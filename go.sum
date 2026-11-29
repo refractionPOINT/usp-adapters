@@ -328,8 +328,8 @@ github.com/refractionPOINT/go-limacharlie/limacharlie v0.0.0-20260917025049-2bcb
 github.com/refractionPOINT/go-limacharlie/limacharlie v0.0.0-20260917025049-2bcb3175e03b/go.mod h1:u4Wgfxz8znmpDhmt6/Sd1pXu72YTk7AhsF3Gda6o7zs=
 github.com/refractionPOINT/go-uspclient v1.6.25 h1:59DmneXWfNQ07MhYXZWhTpY1EPX2u3DWlkmDQqivpoc=
 github.com/refractionPOINT/go-uspclient v1.6.25/go.mod h1:h1KfNViO/o9v9UlgEplvoyA+wByFg3c9jT8nfmOpBKM=
-github.com/refractionPOINT/go-uspclient v1.6.28-0.20261129191021-6cbb63b63cf5 h1:VL4lSLnO8W0IZz/f8xKcwLKlsZBTeAaAvL0ydG9Wf+4=
-github.com/refractionPOINT/go-uspclient v1.6.28-0.20261129191021-6cbb63b63cf5/go.mod h1:n9XDnCE/F10yw2A/I2FjAy1jX1Z8qiDzwAlZWNw1VmE=
+github.com/refractionPOINT/go-uspclient v1.6.28 h1:E6e6lO1ZMDru0CAR81yMn0x27qyoQUCo4zs340lSIAE=
+github.com/refractionPOINT/go-uspclient v1.6.28/go.mod h1:n9XDnCE/F10yw2A/I2FjAy1jX1Z8qiDzwAlZWNw1VmE=
 github.com/refractionPOINT/tail v0.0.0-20211216163028-4472660a31a6 h1:1+7g49ZLqdbxFcqy0ISBs6tXq5dl/D0WV/VQgcvqWhY=
 github.com/refractionPOINT/tail v0.0.0-20211216163028-4472660a31a6/go.mod h1:A+9rV4WFp4DKg1Ym1v6YtCrJ2vvlt1ZA/iml0CNuu2A=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
