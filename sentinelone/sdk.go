@@ -1,6 +1,7 @@
 package usp_sentinelone
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -107,4 +108,116 @@ func (c *SentinelOneClient) GetFromAPI(ctx context.Context, endpoint string, opt
 	}
 
 	return &result, nil
+}
+
+// GraphQLError is a GraphQL "errors" array returned without the data the
+// query asked for. The server answers HTTP 200 for these (the query was
+// received but rejected: an unknown field, a bad filter value, a permission
+// the token lacks), so they are not transient and are never retried.
+type GraphQLError struct {
+	URL      string
+	Messages []string
+}
+
+func (e *GraphQLError) Error() string {
+	return fmt.Sprintf("graphql errors from %q: %s", e.URL, strings.Join(e.Messages, "; "))
+}
+
+// graphQLErrorEntry is one element of a GraphQL response's "errors" array.
+type graphQLErrorEntry struct {
+	Message string `json:"message"`
+}
+
+// UnifiedAlertsPageInfo is the Relay-style page state of an alerts connection.
+type UnifiedAlertsPageInfo struct {
+	HasNextPage bool    `json:"hasNextPage"`
+	EndCursor   *string `json:"endCursor"`
+}
+
+// UnifiedAlertsEdge is one alert of an alerts connection page.
+type UnifiedAlertsEdge struct {
+	Cursor string                 `json:"cursor"`
+	Node   map[string]interface{} `json:"node"`
+}
+
+// UnifiedAlertsPage is the "alerts" connection of a Unified Alert Management
+// GraphQL response: {"data": {"alerts": {"totalCount", "pageInfo", "edges"}}}.
+type UnifiedAlertsPage struct {
+	TotalCount int                   `json:"totalCount"`
+	PageInfo   UnifiedAlertsPageInfo `json:"pageInfo"`
+	Edges      []UnifiedAlertsEdge   `json:"edges"`
+
+	// Warnings holds the messages of a GraphQL "errors" array returned next to
+	// the alerts (a partial result: some nested field failed to resolve).
+	Warnings []string `json:"-"`
+}
+
+type unifiedAlertsResponse struct {
+	Data *struct {
+		Alerts *UnifiedAlertsPage `json:"alerts"`
+	} `json:"data"`
+	Errors []graphQLErrorEntry `json:"errors"`
+}
+
+// GraphQLRequest is the JSON body of a GraphQL POST.
+type GraphQLRequest struct {
+	OperationName string                 `json:"operationName,omitempty"`
+	Query         string                 `json:"query"`
+	Variables     map[string]interface{} `json:"variables,omitempty"`
+}
+
+// PostUnifiedAlertsQuery POSTs an alerts query to the Unified Alert
+// Management GraphQL endpoint and returns the alerts connection page.
+// A non-200 status is an *HTTPError (so 429/5xx stay retryable and other 4xx
+// stay permanent, as for the REST endpoints); a 200 whose body carries GraphQL
+// errors and no alerts is a *GraphQLError.
+func (c *SentinelOneClient) PostUnifiedAlertsQuery(ctx context.Context, endpoint string, body GraphQLRequest) (*UnifiedAlertsPage, error) {
+	u := fmt.Sprintf("%s%s", c.baseURL, endpoint)
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode request %q: %v", u, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request %q: %v", u, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpSentinelOneClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute request %q: %v", u, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response body %q: %v", u, err)
+		}
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			URL:        u,
+			Body:       string(respBody),
+		}
+	}
+
+	var result unifiedAlertsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode response %q: %v", u, err)
+	}
+	messages := make([]string, 0, len(result.Errors))
+	for _, e := range result.Errors {
+		messages = append(messages, e.Message)
+	}
+	if result.Data == nil || result.Data.Alerts == nil {
+		if len(messages) == 0 {
+			messages = append(messages, "response has no data.alerts")
+		}
+		return nil, &GraphQLError{URL: u, Messages: messages}
+	}
+	page := result.Data.Alerts
+	page.Warnings = messages
+	return page, nil
 }

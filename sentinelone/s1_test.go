@@ -403,6 +403,9 @@ func TestIsTransientError(t *testing.T) {
 		{"400 error", &HTTPError{StatusCode: 400, URL: "http://test", Body: "bad request"}, false},
 
 		// Edge cases
+		// A rejected GraphQL query stays permanent even when the server's
+		// message happens to read like a network failure.
+		{"graphql error", &GraphQLError{URL: "http://test", Messages: []string{"failed to execute request upstream"}}, false},
 		{"nil error", nil, false},
 		{"unknown error", errors.New("some random error"), false},
 	}

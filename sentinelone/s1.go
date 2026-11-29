@@ -56,6 +56,12 @@ func isTransientError(err error) bool {
 		return false
 	}
 
+	// A GraphQL query the server rejected fails the same way on every retry.
+	var gqlErr *GraphQLError
+	if errors.As(err, &gqlErr) {
+		return false
+	}
+
 	// Network-related errors are typically transient
 	errStr := err.Error()
 
@@ -132,6 +138,25 @@ type SentinelOneConfig struct {
 	// create dead sensors.
 	CollectAgents      bool          `json:"collect_agents" yaml:"collect_agents"`
 	AgentsPollInterval time.Duration `json:"agents_poll_interval" yaml:"agents_poll_interval"`
+
+	// CollectUnifiedAlerts, when true, also polls the Unified Alert
+	// Management (UAM) GraphQL API and ships one "unified_alerts" record per
+	// alert. UAM is where alerts from every SentinelOne product land
+	// (Singularity Identity/ITDR, Cloud, STAR custom rules, third-party
+	// sources, as well as EDR), several of which the REST endpoints above
+	// never return. Polling is incremental on the alert's createdAt and honors
+	// the site/account scoping above.
+	CollectUnifiedAlerts bool `json:"collect_unified_alerts" yaml:"collect_unified_alerts"`
+	// UnifiedAlertsProducts limits UAM collection to alerts whose
+	// detectionSource.product is one of these comma-separated values (for
+	// example "Identity" for Singularity Identity alerts). Empty collects
+	// alerts from every product.
+	UnifiedAlertsProducts string `json:"unified_alerts_products" yaml:"unified_alerts_products"`
+	// UnifiedAlertsDelay is how far behind the current time each UAM poll
+	// window ends. Alerts become searchable some time after they are created,
+	// so a window that ended at the current time would miss alerts that were
+	// still being indexed. Defaults to 5 minutes.
+	UnifiedAlertsDelay time.Duration `json:"unified_alerts_delay" yaml:"unified_alerts_delay"`
 }
 
 func (c *SentinelOneConfig) Validate() error {
@@ -146,6 +171,12 @@ func (c *SentinelOneConfig) Validate() error {
 	}
 	if _, err := time.Parse(s1TimeFormat, c.StartTime); c.StartTime != "" && err != nil {
 		return fmt.Errorf("invalid start_time: %v", err)
+	}
+	if !c.CollectUnifiedAlerts && strings.TrimSpace(c.UnifiedAlertsProducts) != "" {
+		return errors.New("unified_alerts_products requires collect_unified_alerts")
+	}
+	if c.UnifiedAlertsDelay < 0 {
+		return errors.New("unified_alerts_delay must not be negative")
 	}
 	c.applyDefaults()
 	return nil
@@ -183,6 +214,10 @@ func (c *SentinelOneConfig) applyDefaults() {
 	c.AccountIDs = normalizeCSV(c.AccountIDs)
 	if c.AgentsPollInterval == 0 {
 		c.AgentsPollInterval = defaultAgentsPollInterval
+	}
+	c.UnifiedAlertsProducts = normalizeCSV(c.UnifiedAlertsProducts)
+	if c.UnifiedAlertsDelay <= 0 {
+		c.UnifiedAlertsDelay = defaultUnifiedAlertsDelay
 	}
 }
 
@@ -295,6 +330,21 @@ func newSentinelOneAdapter(ctx context.Context, conf SentinelOneConfig, sink usp
 		nCollecting++
 		a.wgSenders.Add(1)
 		go a.fetchAgents()
+	}
+
+	if a.conf.CollectUnifiedAlerts {
+		// One independent poller per product, each with its own window, so a
+		// failing product filter never holds back or re-ships the others.
+		products := []string{""}
+		if a.conf.UnifiedAlertsProducts != "" {
+			products = uniqueStrings(strings.Split(a.conf.UnifiedAlertsProducts, ","))
+		}
+		for _, product := range products {
+			a.conf.ClientOptions.DebugLog(fmt.Sprintf("starting to fetch unified alerts (product=%q)", product))
+			nCollecting++
+			a.wgSenders.Add(1)
+			go a.fetchUnifiedAlerts(product)
+		}
 	}
 
 	if nCollecting == 0 {
@@ -424,8 +474,9 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 
 // applyScope restricts a request to the configured sites/accounts. Every
 // Management API list endpoint accepts the same siteIds/accountIds filters.
-// It is called from getWithRetry — the single chokepoint every API request
-// goes through — so a future feed cannot forget the tenant scoping.
+// It is called from getWithRetry — the single chokepoint every REST request
+// goes through — so a future REST feed cannot forget the tenant scoping. The
+// GraphQL unified alerts feed scopes its requests in unifiedAlertsRequest.
 func (a *SentinelOneAdapter) applyScope(qValues url.Values) {
 	if a.conf.SiteIDs != "" {
 		qValues.Set("siteIds", a.conf.SiteIDs)
@@ -465,25 +516,42 @@ func (a *SentinelOneAdapter) getWithRetry(endpoint string, qValues url.Values) (
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetching from %s?%s", endpoint, qValues.Encode()))
 
 	var resp *SentinelOnePagedData
+	ok, keepRunning := a.callWithRetry("GetFromAPI()", func() error {
+		var err error
+		resp, err = a.s1Client.GetFromAPI(a.ctx, endpoint, qValues)
+		return err
+	})
+	if !ok {
+		return nil, keepRunning
+	}
+	return resp, true
+}
+
+// callWithRetry runs one API call, retrying transient errors with exponential
+// backoff. ok is true when the call succeeded. keepRunning is false when the
+// calling goroutine should exit: the adapter is stopping, or a permanent error
+// (auth failure, bad request) stopped it. (false, true) means the retries were
+// exhausted and the caller should retain its query and retry next interval.
+func (a *SentinelOneAdapter) callWithRetry(name string, call func() error) (ok bool, keepRunning bool) {
 	var err error
 	for attempt := 0; attempt < a.conf.MaxRetryAttempts; attempt++ {
 		if a.doStop.IsSet() {
-			return nil, false
+			return false, false
 		}
 
-		resp, err = a.s1Client.GetFromAPI(a.ctx, endpoint, qValues)
+		err = call()
 		if err == nil {
-			return resp, true
+			return true, true
 		}
 
 		// Check if this is a transient error worth retrying
 		if !isTransientError(err) {
 			// Permanent error (auth failure, bad request, etc.) - stop the adapter
 			if a.conf.ClientOptions.OnError != nil {
-				a.conf.ClientOptions.OnError(fmt.Errorf("GetFromAPI(): %v", err))
+				a.conf.ClientOptions.OnError(fmt.Errorf("%s: %v", name, err))
 			}
 			a.doStop.Set()
-			return nil, false
+			return false, false
 		}
 
 		// Transient error - log and retry with exponential backoff
@@ -505,7 +573,7 @@ func (a *SentinelOneAdapter) getWithRetry(endpoint string, qValues url.Values) (
 
 		// Wait before retry, but respect doStop
 		if a.doStop.WaitFor(retryDelay) {
-			return nil, false
+			return false, false
 		}
 	}
 
@@ -514,9 +582,9 @@ func (a *SentinelOneAdapter) getWithRetry(endpoint string, qValues url.Values) (
 	// errors).
 	if a.conf.ClientOptions.OnError != nil {
 		a.conf.ClientOptions.OnError(fmt.Errorf(
-			"GetFromAPI(): failed after %d attempts: %v", a.conf.MaxRetryAttempts, err))
+			"%s: failed after %d attempts: %v", name, a.conf.MaxRetryAttempts, err))
 	}
-	return nil, true
+	return false, true
 }
 
 // fetchAgents polls the agent (endpoint) inventory and ships one "agents"
