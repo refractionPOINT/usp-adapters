@@ -56,10 +56,14 @@ func isTransientError(err error) bool {
 		return false
 	}
 
-	// A GraphQL query the server rejected fails the same way on every retry.
+	// GraphQL errors arrive in a 200 and do not say whether the query was
+	// rejected or failed while executing, which is often transient. Retry
+	// them: a persistent one is reported every interval without stopping the
+	// adapter's other feeds. Checked before the string matching below so the
+	// server's message text cannot change the outcome.
 	var gqlErr *GraphQLError
 	if errors.As(err, &gqlErr) {
-		return false
+		return true
 	}
 
 	// Network-related errors are typically transient

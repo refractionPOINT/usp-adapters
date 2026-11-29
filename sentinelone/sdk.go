@@ -110,10 +110,9 @@ func (c *SentinelOneClient) GetFromAPI(ctx context.Context, endpoint string, opt
 	return &result, nil
 }
 
-// GraphQLError is a GraphQL "errors" array returned without the data the
-// query asked for. The server answers HTTP 200 for these (the query was
-// received but rejected: an unknown field, a bad filter value, a permission
-// the token lacks), so they are not transient and are never retried.
+// GraphQLError is a GraphQL "errors" array returned, with HTTP 200, without
+// the data the query asked for. It covers both a rejected query and one that
+// failed while executing; the adapter retries it like a transient error.
 type GraphQLError struct {
 	URL      string
 	Messages []string

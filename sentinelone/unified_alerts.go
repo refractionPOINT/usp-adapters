@@ -181,9 +181,6 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 			startMs = t.UnixMilli()
 		}
 	}
-	if startMs == 0 {
-		startMs = time.Now().Add(-delay - unifiedAlertsFirstWindow).UnixMilli()
-	}
 
 	// A window in progress: its end and the cursor of its next page. Both
 	// survive a failed page so the retry resumes exactly where it stopped.
@@ -195,6 +192,9 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 		isFirstRun = false
 		if cursor == "" {
 			endMs = time.Now().Add(-delay).UnixMilli()
+		}
+		if startMs == 0 {
+			startMs = endMs - unifiedAlertsFirstWindow.Milliseconds()
 		}
 		if startMs > endMs {
 			// start_time in the future, or the clock went back.

@@ -359,9 +359,12 @@ func TestUnifiedAlertsIncrementalNoDuplicates(t *testing.T) {
 	}
 	var storeMu sync.Mutex
 	store := []stored{}
-	add := func(id string, at time.Time) {
+	// The creation time is read under the store lock, as a real store would
+	// stamp it on insert: a query can never see a window that covers an
+	// alert's createdAt before the alert exists.
+	add := func(id string, age time.Duration) {
 		storeMu.Lock()
-		store = append(store, stored{id, at.UnixMilli()})
+		store = append(store, stored{id, time.Now().Add(-age).UnixMilli()})
 		storeMu.Unlock()
 	}
 	const pageSize = 2
@@ -390,7 +393,7 @@ func TestUnifiedAlertsIncrementalNoDuplicates(t *testing.T) {
 	conf.StartTime = time.Now().Add(-time.Hour).UTC().Format(s1TimeFormat)
 	// Alerts already there before the adapter starts, including more than one page.
 	for i := 0; i < 5; i++ {
-		add(fmt.Sprintf("old-%d", i), time.Now().Add(-time.Duration(30+i)*time.Minute))
+		add(fmt.Sprintf("old-%d", i), time.Duration(30+i)*time.Minute)
 	}
 	_, _, sink := startUAMAdapter(t, conf)
 
@@ -400,7 +403,7 @@ func TestUnifiedAlertsIncrementalNoDuplicates(t *testing.T) {
 	}
 	for i := 0; i < 8; i++ {
 		id := fmt.Sprintf("new-%d", i)
-		add(id, time.Now())
+		add(id, 0)
 		want = append(want, id)
 		time.Sleep(7 * time.Millisecond)
 	}
@@ -439,24 +442,43 @@ func TestUnifiedAlertsEmptyResults(t *testing.T) {
 	assert.Equal(t, reqs[0].window().End+1, reqs[1].window().Start, "an empty window still advances")
 }
 
-func TestUnifiedAlertsGraphQLErrorsWithoutDataStopAdapter(t *testing.T) {
+// TestUnifiedAlertsGraphQLErrorsWithoutDataAreRetried: a 200 carrying only
+// GraphQL errors is reported and retried with the identical request, never
+// stopping the adapter (and so never the REST feeds next to it); once the
+// API answers again the same window is collected.
+func TestUnifiedAlertsGraphQLErrorsWithoutDataAreRetried(t *testing.T) {
 	f := newUAMFake(t, func(req uamRequest, n int) (int, interface{}) {
-		return 200, map[string]interface{}{
-			"data":   nil,
-			"errors": []interface{}{map[string]interface{}{"message": "Validation error (FieldUndefined@[alerts/edges/node/bogus])"}},
+		if n <= 4 {
+			return 200, map[string]interface{}{
+				"data":   nil,
+				"errors": []interface{}{map[string]interface{}{"message": "Exception while fetching data (/alerts)"}},
+			}
 		}
+		if n == 5 {
+			return 200, uamPage([]map[string]interface{}{uamAlert("recovered", "2026-01-01T00:00:01Z")}, false, "")
+		}
+		return 200, uamPage(nil, false, "")
 	})
 	l := &uamLog{}
-	a, chStopped, _ := startUAMAdapter(t, uamConfig(f, l))
+	conf := uamConfig(f, l)
+	conf.MaxRetryAttempts = 2
+	conf.StartTime = "2026-01-01T00:00:00Z"
+	_, chStopped, sink := startUAMAdapter(t, conf)
+
+	require.Eventually(t, func() bool { return len(shippedIDs(sink)) == 1 }, 5*time.Second, time.Millisecond)
 	select {
 	case <-chStopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a rejected GraphQL query must stop the adapter")
+		t.Fatal("GraphQL errors must not stop the adapter")
+	default:
 	}
-	assert.Len(t, f.requests(), 1, "a rejected query is not retried")
-	assert.True(t, a.doStop.IsSet())
-	require.NotEmpty(t, l.errs())
-	assert.Contains(t, strings.Join(l.errs(), "\n"), "FieldUndefined")
+	reqs := f.requests()
+	for _, r := range reqs[1:5] {
+		assert.Equal(t, reqs[0].window().Start, r.window().Start, "the failed window is retried from the same start")
+		assert.Equal(t, "", r.after())
+	}
+	assert.Contains(t, strings.Join(l.errs(), "\n"), "Exception while fetching data")
+	assert.Contains(t, strings.Join(l.errs(), "\n"), "failed after 2 attempts")
+	assert.NotEmpty(t, f.restRequests(), "the REST feed keeps polling")
 }
 
 func TestUnifiedAlertsGraphQLPartialErrorsShipAndWarn(t *testing.T) {
