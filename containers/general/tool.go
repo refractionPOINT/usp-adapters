@@ -115,6 +115,10 @@ func printStruct(prefix string, s interface{}, isTop bool) {
 		}
 		components := strings.Split(tag, ",")
 		p := components[0]
+		if val.Type() == reflect.TypeFor[uspclient.ClientOptions]() &&
+			(p == "liveness_timeout" || p == "reconnect_timeout") {
+			continue
+		}
 		if prefix != "" {
 			p = fmt.Sprintf("%s.%s", prefix, p)
 		}
@@ -624,6 +628,10 @@ func parseConfigsFromParams(prefix string, params []string, configs *Configurati
 }
 
 func applyLogging(o uspclient.ClientOptions) uspclient.ClientOptions {
+	// The SDK's opt-in transport timers are not adapter settings. All
+	// launch paths apply this after decoding their configuration.
+	o.LivenessTimeout = 0
+	o.ReconnectTimeout = 0
 	stats := &AdapterStats{
 		lastAck:          time.Now(),
 		lastBackPressure: time.Now(),
