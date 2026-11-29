@@ -403,6 +403,8 @@ func TestIsTransientError(t *testing.T) {
 		{"400 error", &HTTPError{StatusCode: 400, URL: "http://test", Body: "bad request"}, false},
 
 		// Edge cases
+		// GraphQL errors are retried whatever the server's message says.
+		{"graphql error", &GraphQLError{URL: "http://test", Messages: []string{"missing protocol scheme"}}, true},
 		{"nil error", nil, false},
 		{"unknown error", errors.New("some random error"), false},
 	}
