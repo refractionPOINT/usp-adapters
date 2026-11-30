@@ -35,15 +35,43 @@ const (
 	LookbackFailureHistoryPressure
 )
 
+// LookbackReason refines a LookbackFailureInvalidPage failure with a bounded
+// cause, never vendor text. Adapters that do not classify leave it None, and
+// hosts that do not know it can ignore it: the failure is still counted under
+// its Failure category.
+type LookbackReason uint8
+
+const (
+	LookbackReasonNone LookbackReason = iota
+	// The vendor answered with a redirect, which is never followed. SameHost
+	// means the target names the configured host (for example http to https).
+	LookbackReasonRedirectSameHost
+	LookbackReasonRedirectOtherHost
+	// Another non-200 status that is neither a credential, retry nor cursor answer.
+	LookbackReasonHTTP400
+	LookbackReasonHTTP404
+	LookbackReasonHTTPOther
+	// A 200 whose body is not a page of events.
+	LookbackReasonNotLogPage
+	// A 200 without exactly one valid next link.
+	LookbackReasonNextMissing
+	// A next link naming another host than the configured one.
+	LookbackReasonNextOtherHost
+	// A next link rejected for its scheme, path or query.
+	LookbackReasonNextRejected
+)
+
 // LookbackObservation contains deltas, including ongoing collection after startup.
 // Starts and Completed count initial collection streams, not adapter instances.
 // InvalidIDs counts skipped IDs (Okta) or rejected IDs (Entra, which retries the
 // whole page). Fetched counts decoded page items, including repeats and rejects.
 // Confirmed counts receipt ACKs, not durable dedup marker writes. Failures counts
 // failed attempts by Failure; retries may count the same failure again.
+// Reason, when set, refines an invalid-page Failure.
 type LookbackObservation struct {
 	Starts, Completed, Fetched, Confirmed, InvalidIDs, Duplicates, Failures uint64
 	Failure                                                                 LookbackFailure
+	Reason                                                                  LookbackReason
 }
 
 // Observe emits a count delta if enabled. The callback must return promptly and
