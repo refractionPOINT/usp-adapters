@@ -116,17 +116,20 @@ func (a *OktaAdapter) redirectDetail(resp *http.Response) (utils.LookbackReason,
 		return utils.LookbackReasonHTTPOther, "redirect without a usable target refused"
 	}
 	origin := strings.ToLower(target.Scheme) + "://" + target.Host
-	advice := "; redirects are never followed, set the adapter URL to the Okta organization address"
-	if strings.EqualFold(target.Scheme, "https") {
-		advice = "; redirects are never followed, set the adapter URL to " + origin + " if that is the Okta organization address"
+	if canonicalHost(target) != canonicalHost(a.endpoint) {
+		// Never suggest another host: the redirecting server chose it, and the
+		// adapter would send it the API token.
+		return utils.LookbackReasonRedirectOtherHost, "redirect to another host, " + origin + ", refused; redirects are never followed, set the adapter URL to the Okta organization address"
 	}
-	if canonicalHost(target) == canonicalHost(a.endpoint) {
-		if !strings.EqualFold(target.Scheme, a.endpoint.Scheme) || target.Host != a.endpoint.Host {
-			return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused" + advice
-		}
-		return utils.LookbackReasonRedirectSameHost, "redirect to another page on the same host refused; redirects are never followed, is the adapter URL the Okta organization address?"
+	// Name the target only when it is https and spelled differently (scheme or
+	// host name; a default port alone changes nothing).
+	if strings.EqualFold(target.Scheme, "https") && (!strings.EqualFold(target.Scheme, a.endpoint.Scheme) || !strings.EqualFold(target.Hostname(), a.endpoint.Hostname())) {
+		return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused; redirects are never followed, set the adapter URL to " + origin
 	}
-	return utils.LookbackReasonRedirectOtherHost, "redirect to another host, " + origin + ", refused" + advice
+	if !strings.EqualFold(target.Scheme, a.endpoint.Scheme) {
+		return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused; redirects are never followed, set the adapter URL to the Okta organization address"
+	}
+	return utils.LookbackReasonRedirectSameHost, "redirect to another page on the same host refused; redirects are never followed, is the adapter URL the Okta organization address?"
 }
 
 func (a *OktaAdapter) requestPage(ctx context.Context, raw string) (oktaPage, error) {
