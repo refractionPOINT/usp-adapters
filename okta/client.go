@@ -252,13 +252,13 @@ func (a *OktaAdapter) collect(ctx context.Context, g *oktaGeneration) {
 			if ctx.Err() != nil {
 				return
 			}
-			failure := utils.LookbackFailureRequest
+			failure, reason := utils.LookbackFailureRequest, utils.LookbackReasonNone
 			if errors.Is(err, errInvalidContinuation) {
 				failure = utils.LookbackFailureContinuation
 			} else if errors.Is(err, errInvalidPage) {
-				failure = utils.LookbackFailureInvalidPage
+				failure, reason = utils.LookbackFailureInvalidPage, pageReason(err)
 			}
-			a.conf.Lookback.Observe(utils.LookbackObservation{Failures: 1, Failure: failure})
+			a.conf.Lookback.Observe(utils.LookbackObservation{Failures: 1, Failure: failure, Reason: reason})
 			if errors.Is(err, errInvalidContinuation) {
 				// Ordinary mode retains the cursor. Hosted mode can safely re-read
 				// its fixed recent window, but cannot promise recovery of older gaps.

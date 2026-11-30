@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -29,26 +30,106 @@ type oktaPage struct {
 	delay time.Duration
 }
 
+// pageError carries the bounded reason of an invalid page next to its
+// (redacted) text, for the hosted counter.
+type pageError struct {
+	reason utils.LookbackReason
+	err    error
+}
+
+func (e *pageError) Error() string { return e.err.Error() }
+func (e *pageError) Unwrap() error { return e.err }
+
+func invalidPage(reason utils.LookbackReason, detail string, cause error, secrets ...string) error {
+	return &pageError{reason: reason, err: vendorerr.Kind(errInvalidPage, detail, cause, secrets...)}
+}
+
+// pageReason is the bounded reason of an invalid page, or None.
+func pageReason(err error) utils.LookbackReason {
+	var p *pageError
+	if errors.As(err, &p) {
+		return p.reason
+	}
+	return utils.LookbackReasonNone
+}
+
+// canonicalHost compares hosts as the same origin: case, one trailing dot and
+// the scheme's default port are spelling, not another host.
+func canonicalHost(u *url.URL) string {
+	// ASCII-only folding: Unicode case rules would equate look-alikes such as
+	// the Kelvin sign with "k".
+	host := strings.TrimSuffix(strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, u.Hostname()), ".")
+	port := u.Port()
+	switch {
+	case port == "443" && strings.EqualFold(u.Scheme, "https"), port == "80" && strings.EqualFold(u.Scheme, "http"):
+		port = ""
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// validateContinuation accepts only a link to the configured origin's log
+// endpoint. Another host is never accepted: it would receive the API token.
 func (a *OktaAdapter) validateContinuation(raw string) error {
+	rejected := &pageError{reason: utils.LookbackReasonNextRejected, err: errInvalidPage}
 	u, err := url.Parse(raw)
-	if err != nil || u == nil || u.User != nil || u.Fragment != "" || !strings.EqualFold(u.Scheme, a.endpoint.Scheme) || !strings.EqualFold(u.Host, a.endpoint.Host) || u.EscapedPath() != logsURL || u.Opaque != "" {
-		return errInvalidPage
+	if err != nil || u == nil || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return rejected
+	}
+	if u.Host == "" || canonicalHost(u) != canonicalHost(a.endpoint) {
+		return &pageError{reason: utils.LookbackReasonNextOtherHost, err: errInvalidPage}
+	}
+	if !strings.EqualFold(u.Scheme, a.endpoint.Scheme) {
+		return rejected
+	}
+	if u.EscapedPath() != logsURL {
+		return rejected
 	}
 	// A vendor continuation is opaque, but must never carry credentials.
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return errInvalidPage
+		return rejected
 	}
 	if q.Has("until") || (q.Get("sortOrder") != "" && q.Get("sortOrder") != "ASCENDING") {
-		return errInvalidPage
+		return rejected
 	}
 	for key := range q {
 		switch strings.ToLower(key) {
 		case "apikey", "api_key", "access_token", "token", "authorization":
-			return errInvalidPage
+			return rejected
 		}
 	}
 	return nil
+}
+
+// redirectDetail names where a refused redirect pointed (scheme and host only:
+// a path or query could carry anything) and whether it stays on the configured
+// host. A redirect with no usable target is not a redirect to anywhere, so it
+// counts as another status. The text only ever suggests an https address.
+func (a *OktaAdapter) redirectDetail(resp *http.Response) (utils.LookbackReason, string) {
+	target, err := resp.Location()
+	if err != nil || target.Host == "" {
+		return utils.LookbackReasonHTTPOther, "redirect without a usable target refused"
+	}
+	origin := strings.ToLower(target.Scheme) + "://" + target.Host
+	if canonicalHost(target) != canonicalHost(a.endpoint) {
+		// Never suggest another host: the redirecting server chose it, and the
+		// adapter would send it the API token.
+		return utils.LookbackReasonRedirectOtherHost, "redirect to another host, " + origin + ", refused; redirects are never followed, set the adapter URL to the Okta organization address"
+	}
+	// Name the target only when it is https and spelled differently (scheme or
+	// host name; a default port alone changes nothing).
+	if strings.EqualFold(target.Scheme, "https") && (!strings.EqualFold(target.Scheme, a.endpoint.Scheme) || !strings.EqualFold(target.Hostname(), a.endpoint.Hostname())) {
+		return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused; redirects are never followed, set the adapter URL to " + origin
+	}
+	if !strings.EqualFold(target.Scheme, a.endpoint.Scheme) {
+		return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused; redirects are never followed, set the adapter URL to the Okta organization address"
+	}
+	return utils.LookbackReasonRedirectSameHost, "redirect to another page on the same host refused; redirects are never followed, is the adapter URL the Okta organization address?"
 }
 
 func (a *OktaAdapter) requestPage(ctx context.Context, raw string) (oktaPage, error) {
@@ -59,7 +140,7 @@ func (a *OktaAdapter) requestPage(ctx context.Context, raw string) (oktaPage, er
 	secrets := []string{a.conf.ApiKey}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return page, vendorerr.Kind(errInvalidPage, "building request: "+err.Error(), err, secrets...)
+		return page, invalidPage(utils.LookbackReasonNextRejected, "building request: "+err.Error(), err, secrets...)
 	}
 	req.Header.Set("Authorization", "SSWS "+a.conf.ApiKey)
 	req.Header.Set("Accept", "application/json")
@@ -96,7 +177,16 @@ func (a *OktaAdapter) requestPage(ctx context.Context, raw string) (oktaPage, er
 				return page, vendorerr.Kind(errInvalidContinuation, status, nil, secrets...)
 			}
 		}
-		return page, vendorerr.Kind(errInvalidPage, status, nil, secrets...)
+		switch {
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			reason, detail := a.redirectDetail(resp)
+			return page, invalidPage(reason, detail+"; "+status, nil, secrets...)
+		case resp.StatusCode == http.StatusBadRequest:
+			return page, invalidPage(utils.LookbackReasonHTTP400, status, nil, secrets...)
+		case resp.StatusCode == http.StatusNotFound:
+			return page, invalidPage(utils.LookbackReasonHTTP404, status+" (is the adapter URL the Okta organization address?)", nil, secrets...)
+		}
+		return page, invalidPage(utils.LookbackReasonHTTPOther, status, nil, secrets...)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if err != nil {
@@ -108,17 +198,26 @@ func (a *OktaAdapter) requestPage(ctx context.Context, raw string) (oktaPage, er
 	// An invalid 200 keeps the vendor's own words: status and (bounded, redacted) body.
 	received := func() string { return vendorerr.HTTPText(resp, body, false, secrets...) }
 	if err := json.Unmarshal(body, &page.items); err != nil {
-		return page, vendorerr.Kind(errInvalidPage, "decoding JSON response: "+err.Error()+"; received "+received(), err, secrets...)
+		return page, invalidPage(utils.LookbackReasonNotLogPage, "response is not a log page: decoding JSON response: "+err.Error()+"; received "+received(), err, secrets...)
 	}
 	if page.items == nil || len(page.items) > 1000 {
-		return page, vendorerr.Kind(errInvalidPage, "response is not a log page (null or more than 1000 events); received "+received(), nil, secrets...)
+		return page, invalidPage(utils.LookbackReasonNotLogPage, "response is not a log page (null or more than 1000 events); received "+received(), nil, secrets...)
 	}
 	page.next, err = nextLink(resp.Header.Values("Link"))
 	if err != nil {
-		return oktaPage{}, vendorerr.Kind(errInvalidPage, "response Link header has no single valid rel=\"next\" link: "+strings.Join(resp.Header.Values("Link"), ", "), nil, secrets...)
+		return oktaPage{}, invalidPage(utils.LookbackReasonNextMissing, "response Link header has no single valid rel=\"next\" link: "+strings.Join(resp.Header.Values("Link"), ", "), nil, secrets...)
 	}
-	if a.validateContinuation(page.next) != nil {
-		return oktaPage{}, vendorerr.Kind(errInvalidPage, "response next link was rejected as a continuation: "+page.next, nil, secrets...)
+	if err := a.validateContinuation(page.next); err != nil {
+		reason := pageReason(err)
+		detail := "response next link was rejected as a continuation: " + page.next
+		if reason == utils.LookbackReasonNextOtherHost {
+			named := "no host"
+			if u, perr := url.Parse(page.next); perr == nil && u.Host != "" {
+				named = "host " + u.Host
+			}
+			detail = "response next link names " + named + ", not the configured host " + a.endpoint.Host + "; links to another host are never followed: " + page.next
+		}
+		return oktaPage{}, invalidPage(reason, detail, nil, secrets...)
 	}
 	return page, nil
 }
