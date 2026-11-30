@@ -110,6 +110,8 @@ func TestOktaContinuationHostSpelling(t *testing.T) {
 		{"https://acme.okta.com", "https://acme.okta.com../api/v1/logs?after=1", utils.LookbackReasonNextOtherHost},
 		{"https://acme.okta.com", "https://acme-admin.okta.com/api/v1/logs?after=1", utils.LookbackReasonNextOtherHost},
 		{"https://acme.okta.com", "http://acme.okta.com/api/v1/logs?after=1", utils.LookbackReasonNextRejected},
+		{"https://acme.okta.com", "http://evil.example/api/v1/logs?after=1", utils.LookbackReasonNextOtherHost},
+		{"https://acme.okta.com", "https://acme.o\u212Ata.com/api/v1/logs?after=1", utils.LookbackReasonNextOtherHost},
 		{"https://acme.okta.com", "https://user@acme.okta.com/api/v1/logs?after=1", utils.LookbackReasonNextRejected},
 		{"https://acme.okta.com", "https://acme.okta.com/api/v1/logs?after=1&token=x", utils.LookbackReasonNextRejected},
 	}
@@ -215,6 +217,7 @@ func TestOktaRedirectAdviceNeverDowngrades(t *testing.T) {
 		{"https://acme.okta.com", "http://other.example.com/", utils.LookbackReasonRedirectOtherHost, "redirect to another host, http://other.example.com, refused", "set the adapter URL to http"},
 		{"http://acme.okta.com", "https://acme.okta.com/api/v1/logs", utils.LookbackReasonRedirectSameHost, "set the adapter URL to https://acme.okta.com if that is the Okta organization address", ""},
 		{"https://acme.okta.com", "https://acme.okta-emea.com/api/v1/logs", utils.LookbackReasonRedirectOtherHost, "set the adapter URL to https://acme.okta-emea.com if that is the Okta organization address", ""},
+		{"https://acme.okta.com.", "https://acme.okta.com/api/v1/logs", utils.LookbackReasonRedirectSameHost, "set the adapter URL to https://acme.okta.com if that is the Okta organization address", ""},
 	}
 	for _, tc := range cases {
 		endpoint, err := oktaEndpoint(tc.configured)

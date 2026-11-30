@@ -56,7 +56,14 @@ func pageReason(err error) utils.LookbackReason {
 // canonicalHost compares hosts as the same origin: case, one trailing dot and
 // the scheme's default port are spelling, not another host.
 func canonicalHost(u *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	// ASCII-only folding: Unicode case rules would equate look-alikes such as
+	// the Kelvin sign with "k".
+	host := strings.TrimSuffix(strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		return r
+	}, u.Hostname()), ".")
 	port := u.Port()
 	switch {
 	case port == "443" && strings.EqualFold(u.Scheme, "https"), port == "80" && strings.EqualFold(u.Scheme, "http"):
@@ -70,11 +77,14 @@ func canonicalHost(u *url.URL) string {
 func (a *OktaAdapter) validateContinuation(raw string) error {
 	rejected := &pageError{reason: utils.LookbackReasonNextRejected, err: errInvalidPage}
 	u, err := url.Parse(raw)
-	if err != nil || u == nil || u.User != nil || u.Fragment != "" || u.Opaque != "" || !strings.EqualFold(u.Scheme, a.endpoint.Scheme) {
+	if err != nil || u == nil || u.User != nil || u.Fragment != "" || u.Opaque != "" {
 		return rejected
 	}
 	if u.Host == "" || canonicalHost(u) != canonicalHost(a.endpoint) {
 		return &pageError{reason: utils.LookbackReasonNextOtherHost, err: errInvalidPage}
+	}
+	if !strings.EqualFold(u.Scheme, a.endpoint.Scheme) {
+		return rejected
 	}
 	if u.EscapedPath() != logsURL {
 		return rejected
@@ -111,7 +121,7 @@ func (a *OktaAdapter) redirectDetail(resp *http.Response) (utils.LookbackReason,
 		advice = "; redirects are never followed, set the adapter URL to " + origin + " if that is the Okta organization address"
 	}
 	if canonicalHost(target) == canonicalHost(a.endpoint) {
-		if !strings.EqualFold(target.Scheme, a.endpoint.Scheme) {
+		if !strings.EqualFold(target.Scheme, a.endpoint.Scheme) || target.Host != a.endpoint.Host {
 			return utils.LookbackReasonRedirectSameHost, "redirect to " + origin + " (same host) refused" + advice
 		}
 		return utils.LookbackReasonRedirectSameHost, "redirect to another page on the same host refused; redirects are never followed, is the adapter URL the Okta organization address?"
