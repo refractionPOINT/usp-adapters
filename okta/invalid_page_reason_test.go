@@ -43,7 +43,7 @@ func TestOktaInvalidPageNamesItsReason(t *testing.T) {
 		}, utils.LookbackReasonRedirectOtherHost, []string{"redirect to another host, https://Other.example.com, refused", "HTTP 302"}, []string{"abc123", "/login"}},
 		{"redirect without target", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTemporaryRedirect)
-		}, utils.LookbackReasonRedirectOtherHost, []string{"redirect without a usable target refused", "HTTP 307"}, nil},
+		}, utils.LookbackReasonHTTPOther, []string{"redirect without a usable target refused", "HTTP 307"}, nil},
 		{"bad request", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"errorCode":"E0000031"}`)
@@ -201,4 +201,32 @@ func TestOktaInvalidPageReasonReachesCounterAndReport(t *testing.T) {
 		require.Equal(t, utils.LookbackReasonRedirectSameHost, o.Reason)
 	}
 	require.NotZero(t, failures)
+}
+
+// The redirect text never suggests an http address: following that advice on an
+// https adapter would send the API token in clear text.
+func TestOktaRedirectAdviceNeverDowngrades(t *testing.T) {
+	cases := []struct {
+		configured, location string
+		reason               utils.LookbackReason
+		want, absent         string
+	}{
+		{"https://acme.okta.com", "http://acme.okta.com/api/v1/logs", utils.LookbackReasonRedirectSameHost, "redirect to http://acme.okta.com (same host) refused", "set the adapter URL to http"},
+		{"https://acme.okta.com", "http://other.example.com/", utils.LookbackReasonRedirectOtherHost, "redirect to another host, http://other.example.com, refused", "set the adapter URL to http"},
+		{"http://acme.okta.com", "https://acme.okta.com/api/v1/logs", utils.LookbackReasonRedirectSameHost, "set the adapter URL to https://acme.okta.com if that is the Okta organization address", ""},
+		{"https://acme.okta.com", "https://acme.okta-emea.com/api/v1/logs", utils.LookbackReasonRedirectOtherHost, "set the adapter URL to https://acme.okta-emea.com if that is the Okta organization address", ""},
+	}
+	for _, tc := range cases {
+		endpoint, err := oktaEndpoint(tc.configured)
+		require.NoError(t, err)
+		a := &OktaAdapter{endpoint: endpoint}
+		req, _ := http.NewRequest(http.MethodGet, endpoint.String(), nil)
+		resp := &http.Response{StatusCode: http.StatusMovedPermanently, Header: http.Header{"Location": {tc.location}}, Request: req}
+		reason, text := a.redirectDetail(resp)
+		require.Equal(t, tc.reason, reason, tc.location)
+		require.Contains(t, text, tc.want)
+		if tc.absent != "" {
+			require.NotContains(t, text, tc.absent)
+		}
+	}
 }
