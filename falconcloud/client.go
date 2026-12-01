@@ -31,6 +31,7 @@ type FalconCloudConfig struct {
 	ClientOptions   uspclient.ClientOptions `json:"client_options" yaml:"client_options"`
 	ClientId        string                  `json:"client_id" yaml:"client_id"`
 	ClientSecret    string                  `json:"client_secret" yaml:"client_secret"`
+	Cloud           string                  `json:"cloud,omitempty" yaml:"cloud,omitempty"` // us-1, us-2, us-3, eu-1, us-gov-1, us-gov-2; empty autodiscovers, which cannot find the gov clouds
 	IsUsingOffset   bool                    `json:"is_using_offset" yaml:"is_using_offset"`
 	Offset          uint64                  `json:"offset" yaml:"offset"`
 	NotBefore       *time.Time              `json:"not_before,omitempty" yaml:"not_before,omitempty"`
@@ -45,6 +46,9 @@ func (c *FalconCloudConfig) Validate() error {
 	}
 	if c.ClientSecret == "" {
 		return errors.New("missing client secret")
+	}
+	if _, err := falcon.CloudValidate(c.Cloud); err != nil {
+		return fmt.Errorf("cloud: %v", err)
 	}
 	return nil
 }
@@ -73,6 +77,11 @@ func NewFalconCloudAdapter(ctx context.Context, conf FalconCloudConfig) (*Falcon
 		a.conf.WriteTimeoutSec = defaultWriteTimeout
 	}
 	a.writeTimeout = time.Duration(a.conf.WriteTimeoutSec) * time.Second
+
+	// falcon.Cloud() maps an unknown name to us-1, so reject it here instead.
+	if _, err := falcon.CloudValidate(conf.Cloud); err != nil {
+		return nil, nil, fmt.Errorf("cloud: %v", err)
+	}
 
 	var err error
 	a.uspClient, err = uspclient.NewClient(ctx, conf.ClientOptions)
@@ -136,6 +145,7 @@ func (a *FalconCloudAdapter) handleEvent(clientId string, clientSecret string) {
 	client, err := falcon.NewClient(&falcon.ApiConfig{
 		ClientId:     clientId,
 		ClientSecret: clientSecret,
+		Cloud:        falcon.Cloud(a.conf.Cloud),
 		Context:      a.ctx,
 	})
 	if err != nil {
