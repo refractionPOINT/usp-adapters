@@ -90,9 +90,11 @@ var headerFields = map[string]*regexp.Regexp{
 	// A release tag, a module pseudo-version, or a development build.
 	"version":  regexp.MustCompile(`^(v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]{1,80})?|\(devel\))$`),
 	"revision": regexp.MustCompile(`^[0-9a-f]{7,40}(\+modified)?$`),
-	"runtime":  regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40} [a-z0-9]{1,20}/[a-z0-9]{1,20}$`),
-	"adapter":  regexp.MustCompile(`^[a-z0-9_]{1,64}$`),
-	"started":  regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`),
+	// "go1.27.4 linux/amd64", or "go1.27.4 X:nocoverageredesign linux/amd64"
+	// for a toolchain built with experiments.
+	"runtime": regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40}( X:[0-9A-Za-z,_]{1,80})? [a-z0-9]{1,20}/[a-z0-9]{1,20}$`),
+	"adapter": regexp.MustCompile(`^[a-z0-9_]{1,64}$`),
+	"started": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`),
 }
 
 // rePlatform is what a platform name looks like. The platform comes from the
