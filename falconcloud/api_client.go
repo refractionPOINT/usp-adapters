@@ -205,6 +205,21 @@ type falconRoundTripper struct {
 	remaining atomic.Int64
 }
 
+// delay is how long to hold the next request back, given what the API last
+// said was left of its rate limit.
+func (rt *falconRoundTripper) delay() time.Duration {
+	switch remaining := rt.remaining.Load(); {
+	case remaining < 0:
+		return 0
+	case remaining <= falconRateLimitLow:
+		return 500 * time.Millisecond
+	case remaining <= falconRateLimitHigh:
+		return 200 * time.Millisecond
+	default:
+		return 0
+	}
+}
+
 func (rt *falconRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Add("User-Agent", falconUserAgent)
 	req.Header.Add("CrowdStrike-SDK", falconUserAgent)
@@ -214,15 +229,7 @@ func (rt *falconRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		req.Header.Add("Content-Type", "application/json")
 	}
 
-	delay := time.Duration(0)
-	switch remaining := rt.remaining.Load(); {
-	case remaining < 0:
-	case remaining <= falconRateLimitLow:
-		delay = 500 * time.Millisecond
-	case remaining <= falconRateLimitHigh:
-		delay = 200 * time.Millisecond
-	}
-	if delay > 0 {
+	if delay := rt.delay(); delay > 0 {
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:

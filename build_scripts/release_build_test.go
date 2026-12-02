@@ -297,6 +297,14 @@ func TestAdapterBuildsCarrySizeFlags(t *testing.T) {
 					t.Errorf("%s: step %q builds without %s", file, s.ID, flag)
 				}
 			}
+			// The output name says which program it is: a connectivity
+			// tester built from the adapter's package would be the whole
+			// adapter under the wrong name, and without its flags.
+			isAdapterName := strings.Contains(args, "lc_adapter_")
+			isAdapterPkg := strings.HasSuffix(args, "./containers/general")
+			if isAdapterName != isAdapterPkg {
+				t.Errorf("%s: step %q builds %s under a name of the other program", file, s.ID, s.Args[len(s.Args)-1])
+			}
 		}
 		if builds < 20 {
 			t.Errorf("%s: found %d go build steps, expected the adapter and connectivity builds", file, builds)

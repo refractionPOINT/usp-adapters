@@ -65,11 +65,7 @@ func initCrashReporting(args []string) {
 		log("crash reporting disabled: %v", err)
 		return
 	}
-	adapterType := ""
-	if len(args) > 0 && reAdapterType.MatchString(args[0]) {
-		adapterType = args[0]
-	}
-	report, err := setupCrashReporting(dir, crashReportID(args), crashReportHeader(adapterType, time.Now()))
+	report, err := setupCrashReporting(dir, crashReportID(args), crashReportHeader(crashReportAdapterType(args), time.Now()))
 	if err != nil {
 		log("crash reporting disabled: %v", err)
 	}
@@ -77,6 +73,20 @@ func initCrashReporting(args []string) {
 		log("found the report of a previous crash, it will be sent to LimaCharlie (set %s=1 to disable crash reporting)", crashReportDisableEnv)
 	}
 	pendingCrashReport = report
+}
+
+// crashReportAdapterType is the adapter type named on the command line, or
+// empty when it cannot be told. A Windows service is started with its
+// service action first ("-run:<name> <adapter type> ..."), and that is where
+// a crash report matters most: a service has no stderr to read.
+func crashReportAdapterType(args []string) string {
+	if len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		args = args[1:]
+	}
+	if len(args) > 0 && reAdapterType.MatchString(args[0]) {
+		return args[0]
+	}
+	return ""
 }
 
 // crashReportDir picks a directory only this user can write to: a crash file
@@ -97,11 +107,16 @@ func crashReportDir() (string, error) {
 	return filepath.Join(filepath.Dir(exe), crashReportDirName), nil
 }
 
-// crashReportID tells apart the adapters of one machine, which may share the
-// binary and differ only in arguments. The arguments can hold credentials,
-// so only their hash is used.
+// crashReportID tells apart the adapters that may share a crash directory.
+// Those of one machine may share the binary and differ only in arguments.
+// Replicas of one deployment share both, and a volume too when USP_CRASH_DIR
+// points at one, so the host name is part of it: each host or pod keeps its
+// own files. The arguments can hold credentials, so only a hash is used.
 func crashReportID(args []string) string {
 	h := sha256.New()
+	host, _ := os.Hostname()
+	h.Write([]byte(host))
+	h.Write([]byte{0})
 	exe, _ := os.Executable()
 	h.Write([]byte(exe))
 	for _, arg := range args {

@@ -138,7 +138,7 @@ steps:
       - 'GOARCH=arm64'
     waitFor: ['run-tests']
   - name: 'golang:1.27-bookworm'
-    args: ['go', 'build', '-v', '-trimpath', '-ldflags=-s -w', '-o', 'lc_connectivity_solaris_amd64', './containers/general']
+    args: ['go', 'build', '-v', '-trimpath', '-ldflags=-s -w', '-o', 'lc_connectivity_solaris_amd64', './containers/connectivity']
     env:
       - 'GOOS=solaris'
       - 'GOARCH=amd64'

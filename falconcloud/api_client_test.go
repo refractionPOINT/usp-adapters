@@ -240,10 +240,32 @@ func TestFalconCloudHost(t *testing.T) {
 	}
 }
 
-// Close to the rate limit, requests wait; a request whose context ends while
-// waiting is not sent.
+// Close to the rate limit, requests wait. The decision is checked on its own
+// so that the test does not depend on how fast the machine is.
+func TestFalconRoundTripperDelay(t *testing.T) {
+	rt := &falconRoundTripper{}
+	for remaining, want := range map[int64]time.Duration{
+		-1:   0,
+		5999: 0,
+		11:   0,
+		10:   200 * time.Millisecond,
+		8:    200 * time.Millisecond,
+		6:    200 * time.Millisecond,
+		5:    500 * time.Millisecond,
+		3:    500 * time.Millisecond,
+		0:    500 * time.Millisecond,
+	} {
+		rt.remaining.Store(remaining)
+		if got := rt.delay(); got != want {
+			t.Errorf("delay with %d requests left = %v, want %v", remaining, got, want)
+		}
+	}
+}
+
+// The round tripper records what the API says is left, waits accordingly
+// before the next request, and does not send a request whose context ends
+// while it waits.
 func TestFalconRoundTripperSlowsNearRateLimit(t *testing.T) {
-	remaining := "5999"
 	sent := 0
 	rt := &falconRoundTripper{next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		sent++
@@ -251,7 +273,7 @@ func TestFalconRoundTripperSlowsNearRateLimit(t *testing.T) {
 			t.Errorf("no content type on a request without a body")
 		}
 		resp := httptest.NewRecorder()
-		resp.Header().Set("X-Ratelimit-Remaining", remaining)
+		resp.Header().Set("X-Ratelimit-Remaining", "3")
 		return resp.Result(), nil
 	})}
 	rt.remaining.Store(-1)
@@ -262,16 +284,11 @@ func TestFalconRoundTripperSlowsNearRateLimit(t *testing.T) {
 		return time.Since(start), err
 	}
 
-	if d, err := do(context.Background()); err != nil || d > 150*time.Millisecond {
-		t.Fatalf("first request: %v after %v", err, d)
+	if _, err := do(context.Background()); err != nil {
+		t.Fatalf("first request: %v", err)
 	}
-	remaining = "8"
-	if d, err := do(context.Background()); err != nil || d > 150*time.Millisecond {
-		t.Fatalf("request with plenty left: %v after %v", err, d)
-	}
-	remaining = "3"
-	if d, err := do(context.Background()); err != nil || d < 200*time.Millisecond {
-		t.Fatalf("request with 8 left: %v after %v, want a 200ms wait", err, d)
+	if got := rt.remaining.Load(); got != 3 {
+		t.Fatalf("remaining = %d after a response saying 3", got)
 	}
 	if d, err := do(context.Background()); err != nil || d < 500*time.Millisecond {
 		t.Fatalf("request with 3 left: %v after %v, want a 500ms wait", err, d)

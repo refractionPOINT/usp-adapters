@@ -68,6 +68,7 @@ func TestEmbedInfoPlist(t *testing.T) {
 	plist := infoPlist("v1.2.3", 2026)
 	for _, arch := range []string{"amd64", "arm64"} {
 		t.Run(arch, func(t *testing.T) {
+			t.Parallel()
 			path := buildDarwin(t, arch)
 			before := symbolSections(t, path)
 			if len(before) == 0 {
@@ -152,6 +153,7 @@ func TestEmbedInfoPlistInStrippedExecutable(t *testing.T) {
 	plist := infoPlist("v1.2.3", 2026)
 	for _, arch := range []string{"amd64", "arm64"} {
 		t.Run(arch, func(t *testing.T) {
+			t.Parallel()
 			path := buildDarwin(t, arch, "-trimpath", "-ldflags=-s -w")
 			if err := embedFile(path, plist); err != nil {
 				t.Fatalf("embedFile(): %v", err)
@@ -202,6 +204,7 @@ func runOnThisMac(t *testing.T, path string, arch string) {
 }
 
 func TestEmbedInfoPlistRefusals(t *testing.T) {
+	t.Parallel()
 	if err := embedInfoPlist([]byte("MZ this is not a Mach-O file at all, not even close"), infoPlist("v1.2.3", 2026)); err == nil {
 		t.Error("a non Mach-O file was accepted")
 	}

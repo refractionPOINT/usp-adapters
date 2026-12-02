@@ -99,7 +99,10 @@ LimaCharlie when it connects, so that crashes can be found and fixed.
   cache directory (or next to the executable when there is none). Set
   `USP_CRASH_DIR` to use another directory. In a container, point it at a
   volume that survives a restart, otherwise the report is lost with the
-  container.
+  container. The file names include a hash of the host name, so replicas
+  sharing a volume keep separate files; a pod whose host name changes on
+  restart (a Deployment, unlike a StatefulSet) will not find its previous
+  report.
 
 Set the environment variable `USP_NO_CRASH_REPORT=1` to turn this off: nothing
 is written and nothing is sent.

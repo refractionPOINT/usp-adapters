@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,9 @@ func runCrashHelper(t *testing.T, dir string) {
 func claimReport(t *testing.T, dir string) (text string, deliver func()) {
 	t.Helper()
 	report, err := setupCrashReporting(dir, "helper", "header of the next run\n")
+	// setupCrashReporting pointed this process's own crash output at a file
+	// in the test's directory. Let go of it before the directory is removed.
+	t.Cleanup(func() { debug.SetCrashOutput(nil, debug.CrashOptions{}) })
 	if err != nil {
 		t.Fatalf("setupCrashReporting(): %v", err)
 	}
@@ -166,6 +170,24 @@ func TestCrashReportIDSeparatesAdapters(t *testing.T) {
 	}
 	if strings.Contains(a, "514") || len(a) != 16 {
 		t.Fatalf("unexpected ID %q", a)
+	}
+}
+
+func TestCrashReportAdapterType(t *testing.T) {
+	for want, args := range map[string][]string{
+		"syslog":    {"syslog", "port=514"},
+		"simulator": {"-run:my-service", "simulator", "x=1"},
+		"wel":       {"-debug", "wel"},
+		"":          {"config.yaml"},
+	} {
+		if got := crashReportAdapterType(args); got != want {
+			t.Errorf("crashReportAdapterType(%q) = %q, want %q", args, got, want)
+		}
+	}
+	for _, args := range [][]string{nil, {}, {"-run:svc"}, {"client_options.identity.oid=x"}} {
+		if got := crashReportAdapterType(args); got != "" {
+			t.Errorf("crashReportAdapterType(%q) = %q, want none", args, got)
+		}
 	}
 }
 
