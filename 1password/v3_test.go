@@ -1114,6 +1114,57 @@ func TestV3_UpstreamErrorEchoingCredentialsIsRedacted(t *testing.T) {
 	assert.Contains(t, h.logs.warnings[0], "[REDACTED]")
 }
 
+func TestV3_RedactionBeforeTruncationAndEscapedForms(t *testing.T) {
+	// Pick a secret whose Basic value contains "/", the character JSON
+	// encoders like PHP's escape as "\/".
+	// "???" on a 3-byte boundary encodes as "Pz8/".
+	secret := "S3cr3t???Value"
+	basic := base64.StdEncoding.EncodeToString([]byte(testClientID + ":" + secret))
+	require.Contains(t, basic, "/")
+	a := newAdapter(OnePasswordConfig{ClientID: testClientID, ClientSecret: secret}, modeV3)
+	p := newV3Poller(a, t.Context())
+
+	// The secret straddles the 512 byte cut.
+	pad := strings.Repeat("x", maxErrorBodyLog-len("internal: ")-4)
+	body, err := json.Marshal(map[string]string{"code": "internal", "message": pad + secret + " trailing"})
+	require.NoError(t, err)
+	out := p.describeAPIError(body)
+	assert.NotContains(t, out, secret[:4])
+
+	// A raw body that is not {code,message} and echoes the Basic header with
+	// "/" escaped.
+	escaped := strings.ReplaceAll(basic, "/", `\/`)
+	raw := []byte(`{"echo":{"Authorization":"Basic ` + escaped + `"}}`)
+	for _, out := range []string{p.describeAPIError(raw), p.describeOAuthError(raw)} {
+		assert.NotContains(t, out, escaped)
+		assert.NotContains(t, out, basic)
+		assert.Contains(t, out, "[REDACTED]")
+	}
+}
+
+func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+
+	// N has no insert_time in its payload; the mock still files it at
+	// T+59m30s, so queries keep returning it until start_time passes that.
+	t0 := h.at(time.Hour)
+	nAt := t0.Add(59*time.Minute + 30*time.Second)
+	undated := mockV3Event{id: "N", insert: nAt, raw: fmt.Sprintf(`{"id":"N","create_time":%q,"category":"report","action":"report.view"}`, nAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), undated)
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "A and N shipped")
+	h.waitQueries(1)
+
+	// C moves the checkpoint an hour on; the next query starts at
+	// T+59m (1 minute lookback) and still returns N.
+	c := t0.Add(time.Hour)
+	mock.addEvents(v3Event("C", c, c))
+	waitFor(t, func() bool { return h.sink.count() >= 3 }, 5*time.Second, "C shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "A", "N", "C")
+	h.assertNoViolations()
+}
+
 func TestV3_RedirectsAreNotFollowed(t *testing.T) {
 	mock := newMockV3()
 	mock.redirect = true

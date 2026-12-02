@@ -208,6 +208,7 @@ func (p *v3Poller) pollOnce() bool {
 
 	latest := p.checkpoint
 	pageTokens := map[string]struct{}{}
+	undated := []string{}
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -221,14 +222,21 @@ func (p *v3Poller) pollOnce() bool {
 				continue
 			}
 			id := dedupeKey(ev, raw)
-			inserted := p.checkpoint
+			inserted, known := time.Time{}, false
 			if s, ok := ev.GetString("insert_time"); ok {
 				if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-					inserted = t
+					inserted, known = t, true
 					if t.After(latest) {
 						latest = t
 					}
 				}
+			}
+			if !known {
+				// No usable insert_time: re-stamp the id with the checkpoint
+				// of every query that returns it (see below), so it is only
+				// forgotten once a query no longer returns it.
+				undated = append(undated, id)
+				inserted = latest
 			}
 			if _, dup := p.seen[id]; dup {
 				continue
@@ -262,6 +270,11 @@ func (p *v3Poller) pollOnce() bool {
 	}
 
 	p.checkpoint = latest
+	for _, id := range undated {
+		if _, ok := p.seen[id]; ok {
+			p.seen[id] = p.checkpoint
+		}
+	}
 	p.prune(p.checkpoint.Add(-a.v3.lookback))
 	return true
 }
@@ -408,18 +421,18 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 				continue
 			}
 			if resp.StatusCode == http.StatusUnauthorized {
-				p.fail(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", describeAPIError(body)))
+				p.fail(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", p.describeAPIError(body)))
 			} else {
 				p.fail(errors.New("1password v3 audit events: access denied (403) even with a new access token; check that the OAuth application has the \"View audit events\" (audit-events.view) scope and that account is \"-\" or the ID of the account that owns the application"))
 			}
 			return nil, false
 
 		case resp.StatusCode == http.StatusForbidden:
-			p.fail(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", describeAPIError(body), a.conf.account()))
+			p.fail(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", p.describeAPIError(body), a.conf.account()))
 			return nil, false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, describeAPIError(body)))
+			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, p.describeAPIError(body)))
 			return nil, false
 		}
 	}
@@ -497,15 +510,15 @@ func (p *v3Poller) token() (string, bool) {
 			continue
 
 		case http.StatusUnauthorized:
-			p.fail(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", p.describeOAuthError(body)))
 			return "", false
 
 		case http.StatusBadRequest:
-			p.fail(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", p.describeOAuthError(body)))
 			return "", false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, describeOAuthError(body)))
+			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, p.describeOAuthError(body)))
 			return "", false
 		}
 	}
@@ -547,7 +560,13 @@ func (p *v3Poller) fail(err error) {
 	p.a.conf.ClientOptions.OnError(errors.New(p.redact(err.Error())))
 }
 
+// jsonEscapes undoes the JSON escapes that encoders may apply to characters
+// of a base64 value or a token (PHP escapes "/" as "\/" by default), so an
+// echoed secret is still recognised in raw, unparsed error text.
+var jsonEscapes = strings.NewReplacer(`\/`, "/", `/`, "/", `/`, "/", `+`, "+", `+`, "+", `=`, "=", `=`, "=")
+
 func (p *v3Poller) redact(s string) string {
+	s = jsonEscapes.Replace(s)
 	conf := p.a.conf
 	secrets := []string{p.accessToken, conf.ClientSecret}
 	if conf.ClientID != "" || conf.ClientSecret != "" {
@@ -565,29 +584,30 @@ func (p *v3Poller) redact(s string) string {
 }
 
 // describeAPIError renders an Events API error body ({code, message}) for a
-// log line, bounded in size.
-func describeAPIError(body []byte) string {
+// log line: redacted first, then bounded in size, so a secret straddling the
+// cut cannot survive as a prefix.
+func (p *v3Poller) describeAPIError(body []byte) string {
 	var e struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
-		return truncate(fmt.Sprintf("%s: %s", e.Code, e.Message))
+		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Code, e.Message)))
 	}
-	return truncate(strings.TrimSpace(string(body)))
+	return truncate(p.redact(strings.TrimSpace(string(body))))
 }
 
 // describeOAuthError renders an OAuth error body ({error,
-// error_description}) for a log line, bounded in size.
-func describeOAuthError(body []byte) string {
+// error_description}) for a log line, redacted then bounded in size.
+func (p *v3Poller) describeOAuthError(body []byte) string {
 	var e struct {
 		Error       string `json:"error"`
 		Description string `json:"error_description"`
 	}
 	if json.Unmarshal(body, &e) == nil && (e.Error != "" || e.Description != "") {
-		return truncate(fmt.Sprintf("%s: %s", e.Error, e.Description))
+		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Error, e.Description)))
 	}
-	return truncate(strings.TrimSpace(string(body)))
+	return truncate(p.redact(strings.TrimSpace(string(body))))
 }
 
 func truncate(s string) string {
