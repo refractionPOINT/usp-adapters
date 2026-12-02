@@ -158,6 +158,20 @@ func (c *OnePasswordConfig) mode() (apiMode, error) {
 	return modeLegacy, nil
 }
 
+// launchMode is the mode the adapter starts in. It is mode(), except that a
+// config with no credential key at all starts in legacy mode, as the adapter
+// always did before the Events API v3 was added: it polls and 1Password
+// answers 401. Existing deployments with an empty token (hosted records
+// saved before Validate() ran at save time, standalone configs) keep running
+// exactly as before instead of failing to start. Validate() still refuses
+// such a config.
+func (c *OnePasswordConfig) launchMode() (apiMode, error) {
+	if c.Token == "" && c.ClientID == "" && c.ClientSecret == "" && c.Account == "" {
+		return modeLegacy, nil
+	}
+	return c.mode()
+}
+
 // account returns the account path segment for v3 requests.
 func (c *OnePasswordConfig) account() string {
 	if c.Account == "" {
@@ -167,7 +181,7 @@ func (c *OnePasswordConfig) account() string {
 }
 
 func NewOnePasswordpAdapter(ctx context.Context, conf OnePasswordConfig) (*OnePasswordAdapter, chan struct{}, error) {
-	mode, err := conf.mode()
+	mode, err := conf.launchMode()
 	if err != nil {
 		return nil, nil, err
 	}
