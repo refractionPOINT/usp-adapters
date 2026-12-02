@@ -732,6 +732,70 @@ func TestV3_ConstructorRejectsConflictingCredentials(t *testing.T) {
 	assert.Contains(t, err.Error(), "not both")
 }
 
+// A config with no credential key at all (an empty legacy token) started and
+// polled before v3 existed; it must still start in legacy mode, while
+// Validate() keeps refusing it.
+func TestLaunchMode_EmptyLegacyTokenStillStarts(t *testing.T) {
+	empty := OnePasswordConfig{
+		ClientOptions: uspclient.ClientOptions{
+			Identity: uspclient.Identity{Oid: "00000000-0000-0000-0000-000000000000", InstallationKey: "k"},
+			Platform: "json",
+		},
+		Endpoint: "business",
+	}
+	mode, err := empty.launchMode()
+	require.NoError(t, err)
+	assert.Equal(t, modeLegacy, mode)
+	err = empty.Validate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing credentials")
+
+	// Every other config launches in the mode Validate() selects, and the
+	// v3-only mistakes are still refused at launch.
+	cases := []struct {
+		name    string
+		conf    OnePasswordConfig
+		mode    apiMode
+		wantErr string
+	}{
+		{"legacy token", OnePasswordConfig{Token: "t", Endpoint: "business"}, modeLegacy, ""},
+		{"v3 creds", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "eu"}, modeV3, ""},
+		{"both token and creds", OnePasswordConfig{Token: "t", ClientID: "id", ClientSecret: "s"}, 0, "not both"},
+		{"client_id only", OnePasswordConfig{ClientID: "id"}, 0, "missing client_secret"},
+		{"client_secret only", OnePasswordConfig{ClientSecret: "s"}, 0, "missing client_id"},
+		{"account only", OnePasswordConfig{Account: "ABC"}, 0, "account is only used with client_id/client_secret"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mode, err := c.conf.launchMode()
+			if c.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), c.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, c.mode, mode)
+		})
+	}
+}
+
+// The empty-token legacy adapter polls exactly as before: it sends its
+// requests and 1Password refuses them.
+func TestLegacy_EmptyTokenPollsAndIsRefused(t *testing.T) {
+	mock := newMockOnePassword("the-real-token")
+	srv := httptest.NewServer(mock)
+	defer srv.Close()
+
+	a := newDirectAdapter(t, srv.URL)
+	a.conf.Token = ""
+
+	items, cursor, hasMore := a.makeOneRequest(auditURL, "")
+	assert.Nil(t, items)
+	assert.Empty(t, cursor)
+	assert.False(t, hasMore)
+	assert.True(t, mock.badAuth, "the request must reach 1Password and be refused")
+}
+
 func TestV3_EndpointMapping(t *testing.T) {
 	cases := map[string]string{
 		"business":                          "https://api.1password.com",
