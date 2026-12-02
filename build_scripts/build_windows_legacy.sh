@@ -49,8 +49,10 @@ export GOOS=windows
 export GOARCH=amd64
 
 go version
-ldflags=()
+# The same flags as every other release build of the adapter: see the README's
+# "Building" section.
+ldflags='-s -w'
 if [ -n "${ADAPTER_VERSION:-}" ]; then
-  ldflags=(-ldflags "-X main.adapterVersion=${ADAPTER_VERSION}")
+  ldflags="$ldflags -X main.adapterVersion=${ADAPTER_VERSION}"
 fi
-go build -v ${ldflags[@]+"${ldflags[@]}"} -o "$out" "$pkg"
+go build -v -trimpath -tags disable_grpc_modules -ldflags "$ldflags" -o "$out" "$pkg"

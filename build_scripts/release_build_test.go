@@ -267,3 +267,54 @@ func TestMacOSInfoPlistIsEmbeddedBeforeSigning(t *testing.T) {
 		t.Error("sign-binaries does not wait for macos-infoplist")
 	}
 }
+
+// Every build of the adapter that we ship or check carries the flags that
+// keep it small (see the README's "Building" section). A build line added
+// without them would ship a binary several times larger.
+func TestAdapterBuildsCarrySizeFlags(t *testing.T) {
+	for _, file := range []string{"../cloudbuild_release.yaml", "../cloudbuild_general.yaml"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		var b releaseBuild
+		if err := yaml.Unmarshal(data, &b); err != nil {
+			t.Fatalf("parsing %s: %v", file, err)
+		}
+		builds := 0
+		for _, s := range b.Steps {
+			if len(s.Args) < 2 || s.Args[0] != "go" || s.Args[1] != "build" {
+				continue
+			}
+			builds++
+			args := strings.Join(s.Args, " ")
+			want := []string{"-trimpath", "-ldflags=-s -w"}
+			if strings.HasSuffix(args, "./containers/general") && strings.Contains(args, "lc_adapter_") {
+				want = append(want, "-tags=disable_grpc_modules")
+			}
+			for _, flag := range want {
+				if !strings.Contains(args, flag) {
+					t.Errorf("%s: step %q builds without %s", file, s.ID, flag)
+				}
+			}
+		}
+		if builds < 20 {
+			t.Errorf("%s: found %d go build steps, expected the adapter and connectivity builds", file, builds)
+		}
+	}
+
+	for file, want := range map[string][]string{
+		"../containers/general/Dockerfile": {"-trimpath", "-tags disable_grpc_modules", `-ldflags "-s -w `},
+		"build_windows_legacy.sh":          {"-trimpath", "-tags disable_grpc_modules", "ldflags='-s -w'"},
+	} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		for _, flag := range want {
+			if !strings.Contains(string(data), flag) {
+				t.Errorf("%s builds without %s", file, flag)
+			}
+		}
+	}
+}

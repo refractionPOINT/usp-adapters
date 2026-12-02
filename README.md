@@ -137,6 +137,31 @@ Data sent via USP can be formatted in many different ways. Data is processed in 
 1. The various "extractors" defined, like `EventTypePath`, `EventTimePath`, `SensorHostnamePath` and `SensorKeyPath`.
 1. Custom `Mappings` directives provided by the client.
 
+## Building
+
+`go build ./containers/general` is all a development build needs. The release
+builds add flags that make the binary several times smaller:
+
+```
+go build -trimpath -tags disable_grpc_modules -ldflags "-s -w" ./containers/general
+```
+
+- `-ldflags "-s -w"` leaves out the symbol table and the debugger information.
+  Panic and crash stack traces are unaffected: they come from tables the Go
+  runtime always keeps. The cost is that a debugger has no source-level
+  information for a release binary.
+- `-trimpath` records source files by their module path instead of the path
+  on the build machine.
+- `-tags disable_grpc_modules` drops the gRPC extras of the Google Cloud
+  Storage client (DirectPath and its xDS stack). The `gcs` adapter uses the
+  HTTP client, which does not need them. Remove the tag if an adapter ever
+  uses `storage.NewGRPCClient`.
+
+A dependency can cost far more than it looks: a package that builds a client
+for a whole API in a package-level variable links all of it, used or not (see
+`falconcloud/api_client.go`). When adding one, compare the size of
+`go build ./containers/general` before and after.
+
 ## Building a New Adapter Type
 
 Is there an API or data source we don't officially support yet that you'd like to see? You can build one! 

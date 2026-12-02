@@ -20,7 +20,7 @@ func main() { fmt.Println("still runs") }
 
 // buildDarwin cross-compiles a small program the way the release builds the
 // adapter: Go's own linker, no cgo.
-func buildDarwin(t *testing.T, arch string) string {
+func buildDarwin(t *testing.T, arch string, flags ...string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(helperProgram), 0600); err != nil {
@@ -30,7 +30,7 @@ func buildDarwin(t *testing.T, arch string) string {
 		t.Fatal(err)
 	}
 	out := filepath.Join(dir, "helper")
-	cmd := exec.Command("go", "build", "-o", out, ".")
+	cmd := exec.Command("go", append(append([]string{"build"}, flags...), "-o", out, ".")...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOOS=darwin", "GOARCH="+arch, "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
 	if b, err := cmd.CombinedOutput(); err != nil {
@@ -141,6 +141,33 @@ func TestEmbedInfoPlist(t *testing.T) {
 				t.Fatalf("embedding twice: %v", err)
 			}
 
+			runOnThisMac(t, path, arch)
+		})
+	}
+}
+
+// The release builds are stripped (-s -w), which leaves little or nothing in
+// the symbol table to renumber.
+func TestEmbedInfoPlistInStrippedExecutable(t *testing.T) {
+	plist := infoPlist("v1.2.3", 2026)
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			path := buildDarwin(t, arch, "-trimpath", "-ldflags=-s -w")
+			if err := embedFile(path, plist); err != nil {
+				t.Fatalf("embedFile(): %v", err)
+			}
+			f, err := macho.Open(path)
+			if err != nil {
+				t.Fatalf("the result is not a readable Mach-O file: %v", err)
+			}
+			defer f.Close()
+			sect := f.Section("__info_plist")
+			if sect == nil {
+				t.Fatal("no __info_plist section")
+			}
+			if got, err := sect.Data(); err != nil || !bytes.Equal(got, plist) {
+				t.Fatalf("section content differs from the plist (%v)", err)
+			}
 			runOnThisMac(t, path, arch)
 		})
 	}
