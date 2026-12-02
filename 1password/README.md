@@ -73,8 +73,9 @@ Each element of `results` is shipped unmodified. The event time is
   per minute, 30,000 per hour) are shared by every integration on the
   1Password account, so pages are fetched at most four per second.
 - Redirects are not followed, so credentials and tokens only go to the
-  configured endpoint. Credentials and tokens are removed from any error text
-  before it is logged.
+  configured endpoint. Error responses are logged by HTTP status and
+  1Password error code (for example `403 Forbidden permission_denied`) with
+  the adapter's own hint; the server's message text is never logged.
 - Honours `HTTPS_PROXY` / `NO_PROXY`.
 
 ### Coverage limits

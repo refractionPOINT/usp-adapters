@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -72,12 +73,15 @@ type mockV3 struct {
 	failEventRequest   map[int]int // event request number (1-based) -> status
 	failFirstPageToken int         // status for the first request carrying a page_token
 	onPageFail         func()      // called when failFirstPageToken fires
+	failPageTokenAt    int         // the Nth page_token request (1-based) answers 503
+	pageTokenFailed    bool        // failPageTokenAt fired
 	failedAtQuery      int         // number of queries started when it fired
 	tokenGrantDisabled bool        // the app may not use client credentials
 	issueExpired       bool        // issued tokens are already expired
 	pageRateLimited    int         // next N page_token requests answer 429
 	echoAuth           bool        // events errors echo the Authorization header
 	redirect           bool        // events answer 302
+	badLocation        string      // events answer 302 with this malformed Location
 	cycle              bool        // continuation tokens loop A -> B -> A
 	elsewhereHits      int         // requests that followed a redirect
 	eventQueries       []string    // raw query of every events request
@@ -277,6 +281,12 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/elsewhere", http.StatusFound)
 		return
 	}
+	if m.badLocation != "" {
+		// A malformed Location header: Go quotes it in the request error.
+		w.Header()["Location"] = []string{m.badLocation}
+		w.WriteHeader(http.StatusFound)
+		return
+	}
 
 	q := r.URL.Query()
 	for k, v := range q {
@@ -390,6 +400,11 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	if st, ok := m.failEventRequest[n]; ok {
 		writeAPIError(w, st, "internal", "injected failure")
+		return
+	}
+	if m.failPageTokenAt != 0 && q.Has("page_token") && len(m.pageRequests) == m.failPageTokenAt {
+		m.pageTokenFailed = true
+		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "injected failure")
 		return
 	}
 	if m.failFirstPageToken != 0 && q.Has("page_token") {
@@ -1110,8 +1125,239 @@ func TestV3_UpstreamErrorEchoingCredentialsIsRedacted(t *testing.T) {
 	h.stop() // asserts no secret or issued token in any log line
 	h.logs.mu.Lock()
 	defer h.logs.mu.Unlock()
-	assert.Contains(t, h.logs.warnings[0], "502")
-	assert.Contains(t, h.logs.warnings[0], "[REDACTED]")
+	assert.Contains(t, h.logs.warnings[0], "502 Bad Gateway")
+	assert.Contains(t, h.logs.warnings[0], "internal", "the machine-readable code is logged")
+	assert.NotContains(t, h.logs.warnings[0], "Authorization", "upstream free text is never logged")
+}
+
+func TestV3_ErrorTextNeverIncludesUpstreamFreeText(t *testing.T) {
+	// A secret whose Basic value contains "/", which JSON encoders may
+	// escape as "\/" or "/". "???" on a 3-byte boundary encodes as "Pz8/".
+	secret := "S3cr3t???Value"
+	basic := base64.StdEncoding.EncodeToString([]byte(testClientID + ":" + secret))
+	require.Contains(t, basic, "/")
+	bs := `\`
+
+	bodies := map[string]string{
+		"structured, plain":        `{"code":"internal","message":"echo Basic ` + basic + `"}`,
+		"structured, escaped once": `{"code":"internal","message":"echo Basic ` + strings.ReplaceAll(basic, "/", bs+"/") + `"}`,
+		// Already escaped text inside the message survives one JSON decode.
+		"structured, escaped twice": `{"code":"internal","message":"echo Basic ` + strings.ReplaceAll(basic, "/", bs+bs+"u002f") + `"}`,
+		"oauth":                     `{"error":"invalid_client","error_description":"Basic ` + basic + `"}`,
+	}
+	for name, body := range bodies {
+		out := describeAPIError([]byte(body))
+		if strings.HasPrefix(body, `{"error"`) {
+			out = describeOAuthError([]byte(body))
+		}
+		assert.NotContains(t, out, "Basic", name)
+		assert.NotContains(t, out, secret[:4], name)
+		assert.Regexp(t, `^[a-z_]+$`, out, name)
+	}
+
+	// A code that is not a plain identifier is not logged either.
+	for _, body := range []string{
+		`{"code":"Basic ` + basic + `"}`,
+		`{"error":"x y"}`,
+		// Shaped like a code but not a documented one: could be echoed data.
+		`{"code":"customer_data_here","error":"customer_data_here"}`,
+		`{"echo":{"Authorization":"Basic ` + strings.ReplaceAll(basic, "/", bs+"/") + `"}}`,
+		`<html>502 Bad Gateway Basic ` + basic + `</html>`,
+	} {
+		for _, out := range []string{describeAPIError([]byte(body)), describeOAuthError([]byte(body))} {
+			assert.NotContains(t, out, "Basic", body)
+			assert.Contains(t, out, "not logged", body)
+		}
+	}
+	assert.Equal(t, "(empty body)", describeAPIError(nil))
+	assert.Equal(t, "permission_denied", describeAPIError([]byte(`{"code":"permission_denied","message":"token lacks the audit-events.view scope"}`)))
+
+	// The logged status never carries the server's reason phrase.
+	assert.Equal(t, "502 Bad Gateway", statusText(http.StatusBadGateway))
+}
+
+func TestV3_RedactLongestSecretFirst(t *testing.T) {
+	a := newAdapter(OnePasswordConfig{ClientID: testClientID, ClientSecret: "s3cret"}, modeV3)
+	p := newV3Poller(a, t.Context())
+	p.issued = []string{"op_o_c_ABC", "op_o_c_ABCDEF"}
+	p.accessToken = "op_o_c_ABC"
+	assert.Equal(t, "x [REDACTED] y [REDACTED]", p.redact("x op_o_c_ABCDEF y op_o_c_ABC"))
+}
+
+func TestV3_UndatedEventSurvivesMidQueryPrune(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 2
+	// Page 3 of the first query fails, so the query restarts after the cap
+	// prune that ran after page 2.
+	mock.failPageTokenAt = 2
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxSeenIDs = 2 })
+
+	// Page 1: A, B. Page 2: M (no insert_time; the mock files it two hours
+	// later) and N one second after it. Page 3: O. The cap prune after page
+	// 2 forgets everything older than N - 1m; M's id must not depend on that
+	// prune, so the restarted query does not ship M again. (A and B may ship
+	// twice: that is the documented cost of the cap when a query fails part
+	// way.)
+	t0 := h.at(time.Hour)
+	mAt := t0.Add(2 * time.Hour)
+	nAt := mAt.Add(time.Second)
+	oAt := nAt.Add(time.Second)
+	undated := mockV3Event{id: "M", insert: mAt, raw: fmt.Sprintf(`{"id":"M","create_time":%q,"category":"report","action":"report.view"}`, mAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), v3Event("B", t0.Add(time.Second), t0.Add(time.Second)), undated, v3Event("N", nAt, nAt), v3Event("O", oAt, oAt))
+	waitFor(t, func() bool { return h.shippedIDs()["O"] >= 1 }, 5*time.Second, "O shipped")
+	h.waitQueries(3)
+	mock.mu.Lock()
+	fired := mock.pageTokenFailed
+	restart := mock.queryStarts[1].Get("start_time")
+	mock.mu.Unlock()
+	require.True(t, fired, "page 3 of the first query must have failed")
+	assert.Equal(t, h.clock.Now().UTC().Format(time.RFC3339Nano), restart, "the failed query restarts from the unchanged checkpoint")
+	got := h.shippedIDs()
+	for _, id := range []string{"M", "N", "O"} {
+		assert.Equalf(t, 1, got[id], "%s shipped %d times", id, got[id])
+	}
+	h.assertNoViolations()
+}
+
+func TestV3_UndatedEventAcrossChangingReplays(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 2
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxSeenIDs = 2 })
+
+	// Query 1 returns A and the undated M (filed by the mock two hours on).
+	t0 := h.at(time.Hour)
+	mAt := t0.Add(2 * time.Hour)
+	undated := mockV3Event{id: "M", insert: mAt, raw: fmt.Sprintf(`{"id":"M","create_time":%q,"category":"report","action":"report.view"}`, mAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), undated)
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "A and M shipped")
+	h.waitQueries(1)
+
+	// A replay whose first page changes: B (well after A, before M) joins A
+	// on page 1 and the cap prune runs before page 2 returns M again.
+	b := t0.Add(time.Hour)
+	mock.addEvents(v3Event("B", b, b))
+	waitFor(t, func() bool { return h.sink.count() >= 3 }, 5*time.Second, "B shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "A", "M", "B")
+	h.assertNoViolations()
+}
+
+func TestV3_UndatedOverflowIsReported(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxUndated = 2 })
+	for i := 0; i < 3; i++ {
+		at := h.at(time.Hour + time.Duration(i)*time.Second)
+		id := fmt.Sprintf("U%d", i)
+		mock.addEvents(mockV3Event{id: id, insert: at, raw: fmt.Sprintf(`{"id":%q,"category":"report","action":"report.view"}`, id)})
+	}
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return strings.Contains(strings.Join(h.logs.warnings, "\n"), "without insert_time")
+	}, 5*time.Second, "overflow warning")
+	h.stop()
+	assert.Len(t, h.a.v3state.undated.order, 2)
+	// Undated events never move the checkpoint.
+	assert.Equal(t, h.clock.Now(), h.a.v3state.checkpoint)
+	// At most one overflow warning per query, with the eviction count.
+	_, _, queries, _ := mock.snapshot()
+	h.logs.mu.Lock()
+	overflow := 0
+	for _, w := range h.logs.warnings {
+		if strings.Contains(w, "without insert_time") {
+			overflow++
+			// Once over the cap every replay evicts again (documented), so
+			// the count varies per query.
+			assert.Regexp(t, `forgot the \d+ oldest`, w)
+		}
+	}
+	h.logs.mu.Unlock()
+	assert.LessOrEqual(t, overflow, queries)
+}
+
+func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+
+	// N has no insert_time in its payload; the mock still files it at
+	// T+59m30s, so queries keep returning it until start_time passes that.
+	t0 := h.at(time.Hour)
+	nAt := t0.Add(59*time.Minute + 30*time.Second)
+	undated := mockV3Event{id: "N", insert: nAt, raw: fmt.Sprintf(`{"id":"N","create_time":%q,"category":"report","action":"report.view"}`, nAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), undated)
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "A and N shipped")
+	h.waitQueries(1)
+
+	// C moves the checkpoint an hour on; the next query starts at
+	// T+59m (1 minute lookback) and still returns N.
+	c := t0.Add(time.Hour)
+	mock.addEvents(v3Event("C", c, c))
+	waitFor(t, func() bool { return h.sink.count() >= 3 }, 5*time.Second, "C shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "A", "N", "C")
+	h.assertNoViolations()
+}
+
+func TestV3_TransportErrorsAreCategorised(t *testing.T) {
+	mock := newMockV3()
+	mock.badLocation = "http://[::1%zzLEAKMARKER/"
+	h := startV3(t, mock, nil)
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return len(h.logs.warnings) >= 1
+	}, 5*time.Second, "warning")
+	h.stop()
+	lines := h.logs.all()
+	for _, line := range lines {
+		assert.NotContains(t, line, "LEAKMARKER", "server-controlled text from a request error was logged")
+	}
+	assert.Contains(t, strings.Join(lines, "\n"), "request failed: ")
+
+	assert.Equal(t, "timeout", transportError(context.DeadlineExceeded))
+	assert.Equal(t, "DNS lookup failed", transportError(&url.Error{Op: "Get", URL: "https://x", Err: &net.DNSError{Name: "x"}}))
+	assert.Contains(t, transportError(fmt.Errorf("%w (over 5 bytes)", errBodyTooLarge)), "too large")
+	assert.Equal(t, "request error (details not logged)", transportError(fmt.Errorf("failed to parse Location header %q", "secret")))
+}
+
+func TestV3_EventLosingInsertTimeOnReplayNotReshipped(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+	at := h.at(time.Hour)
+	// First served with insert_time...
+	mock.addEvents(v3Event("X", at, at))
+	waitFor(t, func() bool { return h.sink.count() >= 1 }, 5*time.Second, "X shipped")
+	h.waitQueries(1)
+	// ...then without it, and the checkpoint jumps far enough to prune
+	// X's dated entry while the mock keeps returning the undated replay.
+	mock.mu.Lock()
+	mock.events = nil
+	mock.mu.Unlock()
+	later := at.Add(2 * time.Hour)
+	mock.addEvents(
+		mockV3Event{id: "X", insert: later.Add(time.Second), raw: fmt.Sprintf(`{"id":"X","create_time":%q,"category":"report","action":"report.view"}`, at.UTC().Format(time.RFC3339Nano))},
+		v3Event("Y", later, later),
+	)
+	waitFor(t, func() bool { return h.shippedIDs()["Y"] >= 1 }, 5*time.Second, "Y shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "X", "Y")
+}
+
+func TestV3_EventGainingInsertTimeOnReplayNotReshipped(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+	at := h.at(time.Hour)
+	// First served without insert_time...
+	mock.addEvents(mockV3Event{id: "X", insert: at, raw: fmt.Sprintf(`{"id":"X","create_time":%q,"category":"report","action":"report.view"}`, at.UTC().Format(time.RFC3339Nano))})
+	waitFor(t, func() bool { return h.sink.count() >= 1 }, 5*time.Second, "X shipped")
+	h.waitQueries(1)
+	// ...then with it.
+	mock.mu.Lock()
+	mock.events = nil
+	mock.mu.Unlock()
+	mock.addEvents(v3Event("X", at, at))
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "X")
 }
 
 func TestV3_RedirectsAreNotFollowed(t *testing.T) {

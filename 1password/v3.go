@@ -20,14 +20,17 @@ package usp_1password
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,8 +44,10 @@ const (
 	v3TokenPath   = "/v1/oauth/token"
 	v3MaxPageSize = "1000"
 	v3UserAgent   = "LimaCharlie-USP-Adapter/1.0"
-	// maxErrorBodyLog bounds how much of an error body ends up in a log line.
-	maxErrorBodyLog = 512
+	// defaultMaxUndated bounds the ids of events without a usable insert_time that
+	// are remembered across queries. 1Password always sends insert_time, so
+	// this only guards against a misbehaving server or proxy.
+	defaultMaxUndated = 10000
 	// maxPageBody bounds a page of events (1000 events) and maxSmallBody a
 	// token response or an error body, so a misbehaving server or proxy
 	// cannot make the adapter buffer an unbounded body.
@@ -77,6 +82,8 @@ type v3Timings struct {
 	maxRetryAfter time.Duration
 	// maxSeenIDs bounds the dedupe set while one query is being drained.
 	maxSeenIDs int
+	// maxUndated bounds the ids of events without a usable insert_time.
+	maxUndated int
 	// now and wait are the clock and the interruptible sleep (returns true
 	// when ctx is done, i.e. the adapter is stopping).
 	now  func() time.Time
@@ -91,6 +98,7 @@ func defaultV3Timings() v3Timings {
 		defaultRetryAfter:  defaultPollInterval,
 		maxRetryAfter:      time.Hour,
 		maxSeenIDs:         200000,
+		maxUndated:         defaultMaxUndated,
 		now:                time.Now,
 		wait:               sleepCtx,
 	}
@@ -151,6 +159,8 @@ type v3Poller struct {
 	// that a later query can return again (insert_time >= checkpoint -
 	// lookback).
 	seen map[string]time.Time
+	// undated holds the ids of shipped events without a usable insert_time.
+	undated idFIFO
 }
 
 func newV3Poller(a *OnePasswordAdapter, ctx context.Context) *v3Poller {
@@ -208,6 +218,12 @@ func (p *v3Poller) pollOnce() bool {
 
 	latest := p.checkpoint
 	pageTokens := map[string]struct{}{}
+	evicted := 0
+	defer func() {
+		if evicted > 0 {
+			p.warn(fmt.Sprintf("1password v3: more than %d events without insert_time; forgot the %d oldest, which may be shipped again", a.v3.maxUndated, evicted))
+		}
+	}()
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -217,20 +233,44 @@ func (p *v3Poller) pollOnce() bool {
 		for _, raw := range page.Results {
 			ev, err := decodeEvent(raw)
 			if err != nil {
-				p.warn(fmt.Sprintf("1password v3: skipping undecodable event: %v", err))
+				// The decoder error can quote event data: log a fixed text.
+				p.warn("1password v3: skipping an event that is not valid JSON")
 				continue
 			}
 			id := dedupeKey(ev, raw)
-			inserted := p.checkpoint
+			inserted, known := time.Time{}, false
 			if s, ok := ev.GetString("insert_time"); ok {
 				if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-					inserted = t
+					inserted, known = t, true
 					if t.After(latest) {
 						latest = t
 					}
 				}
 			}
-			if _, dup := p.seen[id]; dup {
+			// Check both sets: a replay may carry a usable insert_time where
+			// an earlier response did not, or the reverse.
+			_, dup := p.seen[id]
+			if dup && !known && !p.undated.has(id) {
+				// Shipped earlier with an insert_time, now served without
+				// one: its seen entry may be pruned while this replay keeps
+				// coming back, so remember it as undated too.
+				if p.undated.add(id, a.v3.maxUndated) {
+					evicted++
+				}
+			}
+			if dup || p.undated.has(id) {
+				continue
+			}
+			if !known {
+				// No usable insert_time: nothing tells when a query stops
+				// returning it, so its id goes in a separate set that time
+				// based pruning never touches.
+				if !p.ship(ev) {
+					return false
+				}
+				if p.undated.add(id, a.v3.maxUndated) {
+					evicted++
+				}
 				continue
 			}
 			if !p.ship(ev) {
@@ -266,6 +306,32 @@ func (p *v3Poller) pollOnce() bool {
 	return true
 }
 
+// idFIFO is a bounded set of ids that forgets the oldest when full.
+type idFIFO struct {
+	ids   map[string]struct{}
+	order []string
+}
+
+func (f *idFIFO) has(id string) bool {
+	_, ok := f.ids[id]
+	return ok
+}
+
+// add records id and reports whether an older id had to be forgotten.
+func (f *idFIFO) add(id string, max int) bool {
+	if f.ids == nil {
+		f.ids = map[string]struct{}{}
+	}
+	f.ids[id] = struct{}{}
+	f.order = append(f.order, id)
+	if len(f.order) <= max {
+		return false
+	}
+	delete(f.ids, f.order[0])
+	f.order = f.order[1:]
+	return true
+}
+
 // decodeEvent decodes one event, keeping integers exact. Numbers that the
 // exact decoder rejects (exponent notation such as 1e-07, integers beyond 64
 // bits) fall back to float64 rather than dropping the event.
@@ -291,6 +357,8 @@ func dedupeKey(ev utils.Dict, raw []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+var errBodyTooLarge = errors.New("response body too large")
+
 // readBody reads at most limit bytes of a response body.
 func readBody(r io.Reader, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
@@ -298,7 +366,7 @@ func readBody(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("response larger than %d bytes", limit)
+		return nil, fmt.Errorf("%w (over %d bytes)", errBodyTooLarge, limit)
 	}
 	return b, nil
 }
@@ -367,7 +435,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				p.warn(fmt.Sprintf("1password v3 audit events request failed: %v", err))
+				p.warn("1password v3 audit events request failed: " + transportError(err))
 			}
 			return nil, false
 		}
@@ -381,12 +449,12 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		switch {
 		case resp.StatusCode == http.StatusOK:
 			if readErr != nil {
-				p.warn(fmt.Sprintf("1password v3 audit events: reading response: %v", readErr))
+				p.warn("1password v3 audit events: reading response: " + transportError(readErr))
 				return nil, false
 			}
 			page := &v3Page{}
 			if err := json.Unmarshal(body, page); err != nil {
-				p.fail(fmt.Errorf("1password v3 audit events: invalid json: %v", err))
+				p.fail(fmt.Errorf("1password v3 audit events: response is not valid JSON (%d bytes)", len(body)))
 				return nil, false
 			}
 			return page, true
@@ -419,7 +487,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 			return nil, false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, describeAPIError(body)))
+			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", statusText(resp.StatusCode), describeAPIError(body)))
 			return nil, false
 		}
 	}
@@ -455,7 +523,7 @@ func (p *v3Poller) token() (string, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				p.warn(fmt.Sprintf("1password v3 token request failed: %v", err))
+				p.warn("1password v3 token request failed: " + transportError(err))
 			}
 			return "", false
 		}
@@ -465,7 +533,7 @@ func (p *v3Poller) token() (string, bool) {
 		switch resp.StatusCode {
 		case http.StatusOK:
 			if readErr != nil {
-				p.warn(fmt.Sprintf("1password v3 token response: %v", readErr))
+				p.warn("1password v3 token response: " + transportError(readErr))
 				return "", false
 			}
 			var tr struct {
@@ -505,7 +573,7 @@ func (p *v3Poller) token() (string, bool) {
 			return "", false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, describeOAuthError(body)))
+			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", statusText(resp.StatusCode), describeOAuthError(body)))
 			return "", false
 		}
 	}
@@ -553,9 +621,10 @@ func (p *v3Poller) redact(s string) string {
 	if conf.ClientID != "" || conf.ClientSecret != "" {
 		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(conf.ClientID+":"+conf.ClientSecret)))
 	}
-	for _, sec := range p.issued {
-		secrets = append(secrets, sec)
-	}
+	secrets = append(secrets, p.issued...)
+	// Longest first, so a secret that is a prefix of another cannot leave
+	// the other's suffix behind.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	for _, sec := range secrets {
 		if sec != "" {
 			s = strings.ReplaceAll(s, sec, "[REDACTED]")
@@ -564,35 +633,83 @@ func (p *v3Poller) redact(s string) string {
 	return s
 }
 
+// knownErrorCodes are the documented machine-readable error identifiers of
+// the Events API ({code}) and the OAuth endpoints ({error}). Only these are
+// logged; anything else could be server-chosen text.
+var knownErrorCodes = map[string]struct{}{
+	// Events API
+	"invalid_argument": {}, "unauthenticated": {}, "permission_denied": {},
+	"not_found": {}, "method_not_allowed": {}, "resource_exhausted": {},
+	"internal": {}, "unavailable": {}, "deadline_exceeded": {}, "canceled": {},
+	// OAuth
+	"invalid_request": {}, "invalid_client": {}, "invalid_grant": {},
+	"unauthorized_client": {}, "unsupported_grant_type": {}, "invalid_scope": {},
+	"unauthorized": {}, "server_error": {}, "temporarily_unavailable": {},
+}
+
 // describeAPIError renders an Events API error body ({code, message}) for a
-// log line, bounded in size.
+// log line, and describeOAuthError an OAuth one ({error, ...}). Only the
+// machine-readable code is logged, and only when it is a plain identifier:
+// upstream free text (from 1Password, a proxy or a custom endpoint) could
+// echo request credentials in any encoding, so it never reaches the logs.
+// The log lines carry our own hint for every status instead.
 func describeAPIError(body []byte) string {
-	var e struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
-		return truncate(fmt.Sprintf("%s: %s", e.Code, e.Message))
-	}
-	return truncate(strings.TrimSpace(string(body)))
+	return describeErrorCode(body, "code")
 }
 
-// describeOAuthError renders an OAuth error body ({error,
-// error_description}) for a log line, bounded in size.
 func describeOAuthError(body []byte) string {
-	var e struct {
-		Error       string `json:"error"`
-		Description string `json:"error_description"`
-	}
-	if json.Unmarshal(body, &e) == nil && (e.Error != "" || e.Description != "") {
-		return truncate(fmt.Sprintf("%s: %s", e.Error, e.Description))
-	}
-	return truncate(strings.TrimSpace(string(body)))
+	return describeErrorCode(body, "error")
 }
 
-func truncate(s string) string {
-	if len(s) > maxErrorBodyLog {
-		return s[:maxErrorBodyLog] + "..."
+func describeErrorCode(body []byte, field string) string {
+	if len(body) == 0 {
+		return "(empty body)"
 	}
-	return s
+	var e map[string]interface{}
+	if json.Unmarshal(body, &e) == nil {
+		if code, ok := e[field].(string); ok {
+			if _, known := knownErrorCodes[code]; known {
+				return code
+			}
+		}
+	}
+	return fmt.Sprintf("(%d byte body not logged)", len(body))
+}
+
+// transportError renders a request or body-read error as a local category.
+// The raw error text can quote server-controlled data (Go quotes a malformed
+// redirect Location header, for one), so it is never logged.
+func transportError(err error) string {
+	var ne net.Error
+	switch {
+	case err == nil:
+		return "unknown error"
+	case errors.Is(err, errBodyTooLarge):
+		return err.Error()
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	var recordErr tls.RecordHeaderError
+	switch {
+	case errors.As(err, &dnsErr):
+		return "DNS lookup failed"
+	case errors.As(err, &certErr):
+		return "TLS certificate verification failed"
+	case errors.As(err, &recordErr):
+		return "TLS handshake failed (endpoint does not speak TLS)"
+	case errors.As(err, &opErr):
+		return fmt.Sprintf("network error (%s)", opErr.Op)
+	case errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF):
+		return "connection closed by the server"
+	}
+	return "request error (details not logged)"
+}
+
+// statusText is the status line to log: the code and Go's own text for it,
+// never the server-provided reason phrase.
+func statusText(code int) string {
+	return fmt.Sprintf("%d %s", code, http.StatusText(code))
 }
