@@ -30,7 +30,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -234,7 +233,8 @@ func (p *v3Poller) pollOnce() bool {
 		for _, raw := range page.Results {
 			ev, err := decodeEvent(raw)
 			if err != nil {
-				p.warn(fmt.Sprintf("1password v3: skipping undecodable event: %v", err))
+				// The decoder error can quote event data: log a fixed text.
+				p.warn("1password v3: skipping an event that is not valid JSON")
 				continue
 			}
 			id := dedupeKey(ev, raw)
@@ -250,6 +250,14 @@ func (p *v3Poller) pollOnce() bool {
 			// Check both sets: a replay may carry a usable insert_time where
 			// an earlier response did not, or the reverse.
 			_, dup := p.seen[id]
+			if dup && !known && !p.undated.has(id) {
+				// Shipped earlier with an insert_time, now served without
+				// one: its seen entry may be pruned while this replay keeps
+				// coming back, so remember it as undated too.
+				if p.undated.add(id, a.v3.maxUndated) {
+					evicted++
+				}
+			}
 			if dup || p.undated.has(id) {
 				continue
 			}
@@ -446,7 +454,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 			}
 			page := &v3Page{}
 			if err := json.Unmarshal(body, page); err != nil {
-				p.fail(fmt.Errorf("1password v3 audit events: invalid json: %v", err))
+				p.fail(fmt.Errorf("1password v3 audit events: response is not valid JSON (%d bytes)", len(body)))
 				return nil, false
 			}
 			return page, true
@@ -625,9 +633,19 @@ func (p *v3Poller) redact(s string) string {
 	return s
 }
 
-// reErrorCode matches the machine-readable error identifiers 1Password uses
-// (invalid_argument, permission_denied, invalid_client, ...).
-var reErrorCode = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
+// knownErrorCodes are the documented machine-readable error identifiers of
+// the Events API ({code}) and the OAuth endpoints ({error}). Only these are
+// logged; anything else could be server-chosen text.
+var knownErrorCodes = map[string]struct{}{
+	// Events API
+	"invalid_argument": {}, "unauthenticated": {}, "permission_denied": {},
+	"not_found": {}, "method_not_allowed": {}, "resource_exhausted": {},
+	"internal": {}, "unavailable": {}, "deadline_exceeded": {}, "canceled": {},
+	// OAuth
+	"invalid_request": {}, "invalid_client": {}, "invalid_grant": {},
+	"unauthorized_client": {}, "unsupported_grant_type": {}, "invalid_scope": {},
+	"unauthorized": {}, "server_error": {}, "temporarily_unavailable": {},
+}
 
 // describeAPIError renders an Events API error body ({code, message}) for a
 // log line, and describeOAuthError an OAuth one ({error, ...}). Only the
@@ -649,8 +667,10 @@ func describeErrorCode(body []byte, field string) string {
 	}
 	var e map[string]interface{}
 	if json.Unmarshal(body, &e) == nil {
-		if code, ok := e[field].(string); ok && reErrorCode.MatchString(code) {
-			return code
+		if code, ok := e[field].(string); ok {
+			if _, known := knownErrorCodes[code]; known {
+				return code
+			}
 		}
 	}
 	return fmt.Sprintf("(%d byte body not logged)", len(body))

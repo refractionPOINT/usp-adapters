@@ -1159,6 +1159,8 @@ func TestV3_ErrorTextNeverIncludesUpstreamFreeText(t *testing.T) {
 	for _, body := range []string{
 		`{"code":"Basic ` + basic + `"}`,
 		`{"error":"x y"}`,
+		// Shaped like a code but not a documented one: could be echoed data.
+		`{"code":"customer_data_here","error":"customer_data_here"}`,
 		`{"echo":{"Authorization":"Basic ` + strings.ReplaceAll(basic, "/", bs+"/") + `"}}`,
 		`<html>502 Bad Gateway Basic ` + basic + `</html>`,
 	} {
@@ -1264,7 +1266,9 @@ func TestV3_UndatedOverflowIsReported(t *testing.T) {
 	for _, w := range h.logs.warnings {
 		if strings.Contains(w, "without insert_time") {
 			overflow++
-			assert.Contains(t, w, "forgot the 1 oldest")
+			// Once over the cap every replay evicts again (documented), so
+			// the count varies per query.
+			assert.Regexp(t, `forgot the \d+ oldest`, w)
 		}
 	}
 	h.logs.mu.Unlock()
@@ -1314,6 +1318,29 @@ func TestV3_TransportErrorsAreCategorised(t *testing.T) {
 	assert.Equal(t, "DNS lookup failed", transportError(&url.Error{Op: "Get", URL: "https://x", Err: &net.DNSError{Name: "x"}}))
 	assert.Contains(t, transportError(fmt.Errorf("%w (over 5 bytes)", errBodyTooLarge)), "too large")
 	assert.Equal(t, "request error (details not logged)", transportError(fmt.Errorf("failed to parse Location header %q", "secret")))
+}
+
+func TestV3_EventLosingInsertTimeOnReplayNotReshipped(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+	at := h.at(time.Hour)
+	// First served with insert_time...
+	mock.addEvents(v3Event("X", at, at))
+	waitFor(t, func() bool { return h.sink.count() >= 1 }, 5*time.Second, "X shipped")
+	h.waitQueries(1)
+	// ...then without it, and the checkpoint jumps far enough to prune
+	// X's dated entry while the mock keeps returning the undated replay.
+	mock.mu.Lock()
+	mock.events = nil
+	mock.mu.Unlock()
+	later := at.Add(2 * time.Hour)
+	mock.addEvents(
+		mockV3Event{id: "X", insert: later.Add(time.Second), raw: fmt.Sprintf(`{"id":"X","create_time":%q,"category":"report","action":"report.view"}`, at.UTC().Format(time.RFC3339Nano))},
+		v3Event("Y", later, later),
+	)
+	waitFor(t, func() bool { return h.shippedIDs()["Y"] >= 1 }, 5*time.Second, "Y shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "X", "Y")
 }
 
 func TestV3_EventGainingInsertTimeOnReplayNotReshipped(t *testing.T) {
