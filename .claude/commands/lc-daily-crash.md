@@ -29,6 +29,9 @@ markdown this command reads.
   file path must be one you found with Grep or Read in this checkout or in
   the module cache.
   Anything else is not used in a command; report the entry as malformed.
+- Run `git show` only as `git show <rev>:<path>` and `git log` only as shown
+  in step 3, with no other option: an option such as `--output` writes
+  files.
 
 ## 1. Run the report
 

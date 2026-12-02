@@ -653,6 +653,9 @@ func TestHeaderStaysInStepWithTheAdapter(t *testing.T) {
 			t.Errorf("version %q refused", v)
 		}
 	}
+	if !headerFields["runtime"].MatchString("go1.27.4 X:nocoverageredesign,aliastypeparams linux/amd64") {
+		t.Error("a runtime built with experiments is refused")
+	}
 	if !headerFields["revision"].MatchString("0123abc+modified") {
 		t.Error("a modified revision is refused")
 	}
