@@ -20,12 +20,14 @@ package usp_1password
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -217,6 +219,12 @@ func (p *v3Poller) pollOnce() bool {
 
 	latest := p.checkpoint
 	pageTokens := map[string]struct{}{}
+	evicted := 0
+	defer func() {
+		if evicted > 0 {
+			p.warn(fmt.Sprintf("1password v3: more than %d events without insert_time; forgot the %d oldest, which may be shipped again", a.v3.maxUndated, evicted))
+		}
+	}()
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -239,22 +247,22 @@ func (p *v3Poller) pollOnce() bool {
 					}
 				}
 			}
+			// Check both sets: a replay may carry a usable insert_time where
+			// an earlier response did not, or the reverse.
+			_, dup := p.seen[id]
+			if dup || p.undated.has(id) {
+				continue
+			}
 			if !known {
 				// No usable insert_time: nothing tells when a query stops
 				// returning it, so its id goes in a separate set that time
 				// based pruning never touches.
-				if p.undated.has(id) {
-					continue
-				}
 				if !p.ship(ev) {
 					return false
 				}
 				if p.undated.add(id, a.v3.maxUndated) {
-					p.warn(fmt.Sprintf("1password v3: more than %d events without insert_time; forgetting the oldest, which may be shipped again", a.v3.maxUndated))
+					evicted++
 				}
-				continue
-			}
-			if _, dup := p.seen[id]; dup {
 				continue
 			}
 			if !p.ship(ev) {
@@ -341,6 +349,8 @@ func dedupeKey(ev utils.Dict, raw []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+var errBodyTooLarge = errors.New("response body too large")
+
 // readBody reads at most limit bytes of a response body.
 func readBody(r io.Reader, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
@@ -348,7 +358,7 @@ func readBody(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("response larger than %d bytes", limit)
+		return nil, fmt.Errorf("%w (over %d bytes)", errBodyTooLarge, limit)
 	}
 	return b, nil
 }
@@ -417,7 +427,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				p.warn(fmt.Sprintf("1password v3 audit events request failed: %v", err))
+				p.warn("1password v3 audit events request failed: " + transportError(err))
 			}
 			return nil, false
 		}
@@ -431,7 +441,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		switch {
 		case resp.StatusCode == http.StatusOK:
 			if readErr != nil {
-				p.warn(fmt.Sprintf("1password v3 audit events: reading response: %v", readErr))
+				p.warn("1password v3 audit events: reading response: " + transportError(readErr))
 				return nil, false
 			}
 			page := &v3Page{}
@@ -505,7 +515,7 @@ func (p *v3Poller) token() (string, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				p.warn(fmt.Sprintf("1password v3 token request failed: %v", err))
+				p.warn("1password v3 token request failed: " + transportError(err))
 			}
 			return "", false
 		}
@@ -515,7 +525,7 @@ func (p *v3Poller) token() (string, bool) {
 		switch resp.StatusCode {
 		case http.StatusOK:
 			if readErr != nil {
-				p.warn(fmt.Sprintf("1password v3 token response: %v", readErr))
+				p.warn("1password v3 token response: " + transportError(readErr))
 				return "", false
 			}
 			var tr struct {
@@ -644,6 +654,38 @@ func describeErrorCode(body []byte, field string) string {
 		}
 	}
 	return fmt.Sprintf("(%d byte body not logged)", len(body))
+}
+
+// transportError renders a request or body-read error as a local category.
+// The raw error text can quote server-controlled data (Go quotes a malformed
+// redirect Location header, for one), so it is never logged.
+func transportError(err error) string {
+	var ne net.Error
+	switch {
+	case err == nil:
+		return "unknown error"
+	case errors.Is(err, errBodyTooLarge):
+		return err.Error()
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+		return "timeout"
+	}
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	var recordErr tls.RecordHeaderError
+	switch {
+	case errors.As(err, &dnsErr):
+		return "DNS lookup failed"
+	case errors.As(err, &certErr):
+		return "TLS certificate verification failed"
+	case errors.As(err, &recordErr):
+		return "TLS handshake failed (endpoint does not speak TLS)"
+	case errors.As(err, &opErr):
+		return fmt.Sprintf("network error (%s)", opErr.Op)
+	case errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF):
+		return "connection closed by the server"
+	}
+	return "request error (details not logged)"
 }
 
 // statusText is the status line to log: the code and Go's own text for it,

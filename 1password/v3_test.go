@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -80,6 +81,7 @@ type mockV3 struct {
 	pageRateLimited    int         // next N page_token requests answer 429
 	echoAuth           bool        // events errors echo the Authorization header
 	redirect           bool        // events answer 302
+	badLocation        string      // events answer 302 with this malformed Location
 	cycle              bool        // continuation tokens loop A -> B -> A
 	elsewhereHits      int         // requests that followed a redirect
 	eventQueries       []string    // raw query of every events request
@@ -277,6 +279,12 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	if m.redirect {
 		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		return
+	}
+	if m.badLocation != "" {
+		// A malformed Location header: Go quotes it in the request error.
+		w.Header()["Location"] = []string{m.badLocation}
+		w.WriteHeader(http.StatusFound)
 		return
 	}
 
@@ -1249,6 +1257,18 @@ func TestV3_UndatedOverflowIsReported(t *testing.T) {
 	assert.Len(t, h.a.v3state.undated.order, 2)
 	// Undated events never move the checkpoint.
 	assert.Equal(t, h.clock.Now(), h.a.v3state.checkpoint)
+	// At most one overflow warning per query, with the eviction count.
+	_, _, queries, _ := mock.snapshot()
+	h.logs.mu.Lock()
+	overflow := 0
+	for _, w := range h.logs.warnings {
+		if strings.Contains(w, "without insert_time") {
+			overflow++
+			assert.Contains(t, w, "forgot the 1 oldest")
+		}
+	}
+	h.logs.mu.Unlock()
+	assert.LessOrEqual(t, overflow, queries)
 }
 
 func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {
@@ -1272,6 +1292,45 @@ func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {
 	h.waitQueries(3)
 	assertExactlyOnce(t, h.shippedIDs(), "A", "N", "C")
 	h.assertNoViolations()
+}
+
+func TestV3_TransportErrorsAreCategorised(t *testing.T) {
+	mock := newMockV3()
+	mock.badLocation = "http://[::1%zzLEAKMARKER/"
+	h := startV3(t, mock, nil)
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return len(h.logs.warnings) >= 1
+	}, 5*time.Second, "warning")
+	h.stop()
+	lines := h.logs.all()
+	for _, line := range lines {
+		assert.NotContains(t, line, "LEAKMARKER", "server-controlled text from a request error was logged")
+	}
+	assert.Contains(t, strings.Join(lines, "\n"), "request failed: ")
+
+	assert.Equal(t, "timeout", transportError(context.DeadlineExceeded))
+	assert.Equal(t, "DNS lookup failed", transportError(&url.Error{Op: "Get", URL: "https://x", Err: &net.DNSError{Name: "x"}}))
+	assert.Contains(t, transportError(fmt.Errorf("%w (over 5 bytes)", errBodyTooLarge)), "too large")
+	assert.Equal(t, "request error (details not logged)", transportError(fmt.Errorf("failed to parse Location header %q", "secret")))
+}
+
+func TestV3_EventGainingInsertTimeOnReplayNotReshipped(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+	at := h.at(time.Hour)
+	// First served without insert_time...
+	mock.addEvents(mockV3Event{id: "X", insert: at, raw: fmt.Sprintf(`{"id":"X","create_time":%q,"category":"report","action":"report.view"}`, at.UTC().Format(time.RFC3339Nano))})
+	waitFor(t, func() bool { return h.sink.count() >= 1 }, 5*time.Second, "X shipped")
+	h.waitQueries(1)
+	// ...then with it.
+	mock.mu.Lock()
+	mock.events = nil
+	mock.mu.Unlock()
+	mock.addEvents(v3Event("X", at, at))
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "X")
 }
 
 func TestV3_RedirectsAreNotFollowed(t *testing.T) {
