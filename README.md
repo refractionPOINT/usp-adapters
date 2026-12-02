@@ -84,6 +84,26 @@ deduplicated:
 Set the environment variable `USP_LOG_NO_DEDUP=1` to print every line
 unchanged.
 
+### Crash reports
+If the adapter crashes (an unrecovered panic or a fatal runtime error), the Go
+runtime prints the reason and the goroutine stack to stderr. The adapter also
+keeps a copy in a file, and the next time it starts it sends that report to
+LimaCharlie when it connects, so that crashes can be found and fixed.
+
+- A report holds the adapter version, the panic message, and the stack:
+  function names, source file and line, and call arguments as raw words. It
+  holds no configuration, credentials, environment variables or memory content.
+- It is at most 64 KB and is sent once. If a crash happens again before the
+  previous report was sent, only the latest is kept.
+- The files are kept in a `limacharlie-adapter` directory under the user's
+  cache directory (or next to the executable when there is none). Set
+  `USP_CRASH_DIR` to use another directory. In a container, point it at a
+  volume that survives a restart, otherwise the report is lost with the
+  container.
+
+Set the environment variable `USP_NO_CRASH_REPORT=1` to turn this off: nothing
+is written and nothing is sent.
+
 ### Multi-Adapter
 If running using a configuration file, it is possible to run multiple instances of the same adapter type within a single instance of the adapter
 process. To do this, simply make the config file multiple "documents" (in JSON or YAML format) within the same file, like:

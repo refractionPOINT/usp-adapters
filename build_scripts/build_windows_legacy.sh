@@ -19,6 +19,7 @@
 # the linux_amd64 archive.
 #
 # Usage: build_windows_legacy.sh <output.exe> <package>
+# Set ADAPTER_VERSION to stamp the release version into the binary.
 set -euo pipefail
 
 LEGACY_GO_VERSION='1.27.4-1'
@@ -48,4 +49,8 @@ export GOOS=windows
 export GOARCH=amd64
 
 go version
-go build -v -o "$out" "$pkg"
+ldflags=()
+if [ -n "${ADAPTER_VERSION:-}" ]; then
+  ldflags=(-ldflags "-X main.adapterVersion=${ADAPTER_VERSION}")
+fi
+go build -v ${ldflags[@]+"${ldflags[@]}"} -o "$out" "$pkg"
