@@ -73,6 +73,7 @@ type mockV3 struct {
 	failFirstPageToken int         // status for the first request carrying a page_token
 	onPageFail         func()      // called when failFirstPageToken fires
 	failPageTokenAt    int         // the Nth page_token request (1-based) answers 503
+	pageTokenFailed    bool        // failPageTokenAt fired
 	failedAtQuery      int         // number of queries started when it fired
 	tokenGrantDisabled bool        // the app may not use client credentials
 	issueExpired       bool        // issued tokens are already expired
@@ -394,6 +395,7 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if m.failPageTokenAt != 0 && q.Has("page_token") && len(m.pageRequests) == m.failPageTokenAt {
+		m.pageTokenFailed = true
 		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "injected failure")
 		return
 	}
@@ -1115,52 +1117,61 @@ func TestV3_UpstreamErrorEchoingCredentialsIsRedacted(t *testing.T) {
 	h.stop() // asserts no secret or issued token in any log line
 	h.logs.mu.Lock()
 	defer h.logs.mu.Unlock()
-	assert.Contains(t, h.logs.warnings[0], "502")
-	assert.Contains(t, h.logs.warnings[0], "[REDACTED]")
+	assert.Contains(t, h.logs.warnings[0], "502 Bad Gateway")
+	assert.Contains(t, h.logs.warnings[0], "internal", "the machine-readable code is logged")
+	assert.NotContains(t, h.logs.warnings[0], "Authorization", "upstream free text is never logged")
 }
 
-func TestV3_RedactionBeforeTruncationAndEscapedForms(t *testing.T) {
-	// Pick a secret whose Basic value contains "/", the character JSON
-	// encoders like PHP's escape as "\/".
-	// "???" on a 3-byte boundary encodes as "Pz8/".
+func TestV3_ErrorTextNeverIncludesUpstreamFreeText(t *testing.T) {
+	// A secret whose Basic value contains "/", which JSON encoders may
+	// escape as "\/" or "/". "???" on a 3-byte boundary encodes as "Pz8/".
 	secret := "S3cr3t???Value"
 	basic := base64.StdEncoding.EncodeToString([]byte(testClientID + ":" + secret))
 	require.Contains(t, basic, "/")
-	a := newAdapter(OnePasswordConfig{ClientID: testClientID, ClientSecret: secret}, modeV3)
-	p := newV3Poller(a, t.Context())
-
-	// The secret straddles the 512 byte cut, in both error shapes.
-	pad := strings.Repeat("x", maxErrorBodyLog-len("internal: ")-4)
-	apiBody, err := json.Marshal(map[string]string{"code": "internal", "message": pad + secret + " trailing"})
-	require.NoError(t, err)
-	oauthBody, err := json.Marshal(map[string]string{"error": "internal", "error_description": pad + secret + " trailing"})
-	require.NoError(t, err)
-	for _, out := range []string{p.describeAPIError(apiBody), p.describeOAuthError(oauthBody)} {
-		assert.NotContains(t, out, secret[:4])
-		assert.Contains(t, out, "x[RED...", "redacted first, then cut")
-	}
-
-	// A structured message is decoded before redaction, so JSON escapes of
-	// the Basic value are matched.
 	bs := `\`
-	for _, esc := range []string{bs + "/", bs + "u002f", bs + "u002F"} {
-		escaped := strings.ReplaceAll(basic, "/", esc)
-		body := []byte(`{"code":"internal","message":"echo Basic ` + escaped + `"}`)
-		out := p.describeAPIError(body)
-		assert.NotContains(t, out, basic, esc)
-		assert.Contains(t, out, "[REDACTED]", esc)
+
+	bodies := map[string]string{
+		"structured, plain":        `{"code":"internal","message":"echo Basic ` + basic + `"}`,
+		"structured, escaped once": `{"code":"internal","message":"echo Basic ` + strings.ReplaceAll(basic, "/", bs+"/") + `"}`,
+		// Already escaped text inside the message survives one JSON decode.
+		"structured, escaped twice": `{"code":"internal","message":"echo Basic ` + strings.ReplaceAll(basic, "/", bs+bs+"u002f") + `"}`,
+		"oauth":                     `{"error":"invalid_client","error_description":"Basic ` + basic + `"}`,
+	}
+	for name, body := range bodies {
+		out := describeAPIError([]byte(body))
+		if strings.HasPrefix(body, `{"error"`) {
+			out = describeOAuthError([]byte(body))
+		}
+		assert.NotContains(t, out, "Basic", name)
+		assert.NotContains(t, out, secret[:4], name)
+		assert.Regexp(t, `^[a-z_]+$`, out, name)
 	}
 
-	// Any other body is never logged, whatever encoding it uses.
-	for _, esc := range []string{"/", bs + "/", bs + "u002f", bs + "u002B"} {
-		escaped := strings.ReplaceAll(basic, "/", esc)
-		raw := []byte(`{"echo":{"Authorization":"Basic ` + escaped + `"}}`)
-		for _, out := range []string{p.describeAPIError(raw), p.describeOAuthError(raw)} {
-			assert.NotContains(t, out, "Basic", esc)
-			assert.Contains(t, out, "not logged", esc)
+	// A code that is not a plain identifier is not logged either.
+	for _, body := range []string{
+		`{"code":"Basic ` + basic + `"}`,
+		`{"error":"x y"}`,
+		`{"echo":{"Authorization":"Basic ` + strings.ReplaceAll(basic, "/", bs+"/") + `"}}`,
+		`<html>502 Bad Gateway Basic ` + basic + `</html>`,
+	} {
+		for _, out := range []string{describeAPIError([]byte(body)), describeOAuthError([]byte(body))} {
+			assert.NotContains(t, out, "Basic", body)
+			assert.Contains(t, out, "not logged", body)
 		}
 	}
-	assert.Equal(t, "(empty body)", p.describeAPIError(nil))
+	assert.Equal(t, "(empty body)", describeAPIError(nil))
+	assert.Equal(t, "permission_denied", describeAPIError([]byte(`{"code":"permission_denied","message":"token lacks the audit-events.view scope"}`)))
+
+	// The logged status never carries the server's reason phrase.
+	assert.Equal(t, "502 Bad Gateway", statusText(http.StatusBadGateway))
+}
+
+func TestV3_RedactLongestSecretFirst(t *testing.T) {
+	a := newAdapter(OnePasswordConfig{ClientID: testClientID, ClientSecret: "s3cret"}, modeV3)
+	p := newV3Poller(a, t.Context())
+	p.issued = []string{"op_o_c_ABC", "op_o_c_ABCDEF"}
+	p.accessToken = "op_o_c_ABC"
+	assert.Equal(t, "x [REDACTED] y [REDACTED]", p.redact("x op_o_c_ABCDEF y op_o_c_ABC"))
 }
 
 func TestV3_UndatedEventSurvivesMidQueryPrune(t *testing.T) {
@@ -1173,10 +1184,10 @@ func TestV3_UndatedEventSurvivesMidQueryPrune(t *testing.T) {
 
 	// Page 1: A, B. Page 2: M (no insert_time; the mock files it two hours
 	// later) and N one second after it. Page 3: O. The cap prune after page
-	// 2 forgets everything older than N - 1m; M's provisional stamp is B's
-	// time, so without keeping undated ids the restarted query ships M again.
-	// (A and B may ship twice: that is the documented cost of the cap when a
-	// query fails part way.)
+	// 2 forgets everything older than N - 1m; M's id must not depend on that
+	// prune, so the restarted query does not ship M again. (A and B may ship
+	// twice: that is the documented cost of the cap when a query fails part
+	// way.)
 	t0 := h.at(time.Hour)
 	mAt := t0.Add(2 * time.Hour)
 	nAt := mAt.Add(time.Second)
@@ -1185,11 +1196,59 @@ func TestV3_UndatedEventSurvivesMidQueryPrune(t *testing.T) {
 	mock.addEvents(v3Event("A", t0, t0), v3Event("B", t0.Add(time.Second), t0.Add(time.Second)), undated, v3Event("N", nAt, nAt), v3Event("O", oAt, oAt))
 	waitFor(t, func() bool { return h.shippedIDs()["O"] >= 1 }, 5*time.Second, "O shipped")
 	h.waitQueries(3)
+	mock.mu.Lock()
+	fired := mock.pageTokenFailed
+	restart := mock.queryStarts[1].Get("start_time")
+	mock.mu.Unlock()
+	require.True(t, fired, "page 3 of the first query must have failed")
+	assert.Equal(t, h.clock.Now().UTC().Format(time.RFC3339Nano), restart, "the failed query restarts from the unchanged checkpoint")
 	got := h.shippedIDs()
 	for _, id := range []string{"M", "N", "O"} {
 		assert.Equalf(t, 1, got[id], "%s shipped %d times", id, got[id])
 	}
 	h.assertNoViolations()
+}
+
+func TestV3_UndatedEventAcrossChangingReplays(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 2
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxSeenIDs = 2 })
+
+	// Query 1 returns A and the undated M (filed by the mock two hours on).
+	t0 := h.at(time.Hour)
+	mAt := t0.Add(2 * time.Hour)
+	undated := mockV3Event{id: "M", insert: mAt, raw: fmt.Sprintf(`{"id":"M","create_time":%q,"category":"report","action":"report.view"}`, mAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), undated)
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "A and M shipped")
+	h.waitQueries(1)
+
+	// A replay whose first page changes: B (well after A, before M) joins A
+	// on page 1 and the cap prune runs before page 2 returns M again.
+	b := t0.Add(time.Hour)
+	mock.addEvents(v3Event("B", b, b))
+	waitFor(t, func() bool { return h.sink.count() >= 3 }, 5*time.Second, "B shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), "A", "M", "B")
+	h.assertNoViolations()
+}
+
+func TestV3_UndatedOverflowIsReported(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxUndated = 2 })
+	for i := 0; i < 3; i++ {
+		at := h.at(time.Hour + time.Duration(i)*time.Second)
+		id := fmt.Sprintf("U%d", i)
+		mock.addEvents(mockV3Event{id: id, insert: at, raw: fmt.Sprintf(`{"id":%q,"category":"report","action":"report.view"}`, id)})
+	}
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return strings.Contains(strings.Join(h.logs.warnings, "\n"), "without insert_time")
+	}, 5*time.Second, "overflow warning")
+	h.stop()
+	assert.Len(t, h.a.v3state.undated.order, 2)
+	// Undated events never move the checkpoint.
+	assert.Equal(t, h.clock.Now(), h.a.v3state.checkpoint)
 }
 
 func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {

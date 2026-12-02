@@ -28,6 +28,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,8 +43,10 @@ const (
 	v3TokenPath   = "/v1/oauth/token"
 	v3MaxPageSize = "1000"
 	v3UserAgent   = "LimaCharlie-USP-Adapter/1.0"
-	// maxErrorBodyLog bounds how much of an error body ends up in a log line.
-	maxErrorBodyLog = 512
+	// defaultMaxUndated bounds the ids of events without a usable insert_time that
+	// are remembered across queries. 1Password always sends insert_time, so
+	// this only guards against a misbehaving server or proxy.
+	defaultMaxUndated = 10000
 	// maxPageBody bounds a page of events (1000 events) and maxSmallBody a
 	// token response or an error body, so a misbehaving server or proxy
 	// cannot make the adapter buffer an unbounded body.
@@ -77,6 +81,8 @@ type v3Timings struct {
 	maxRetryAfter time.Duration
 	// maxSeenIDs bounds the dedupe set while one query is being drained.
 	maxSeenIDs int
+	// maxUndated bounds the ids of events without a usable insert_time.
+	maxUndated int
 	// now and wait are the clock and the interruptible sleep (returns true
 	// when ctx is done, i.e. the adapter is stopping).
 	now  func() time.Time
@@ -91,6 +97,7 @@ func defaultV3Timings() v3Timings {
 		defaultRetryAfter:  defaultPollInterval,
 		maxRetryAfter:      time.Hour,
 		maxSeenIDs:         200000,
+		maxUndated:         defaultMaxUndated,
 		now:                time.Now,
 		wait:               sleepCtx,
 	}
@@ -151,6 +158,8 @@ type v3Poller struct {
 	// that a later query can return again (insert_time >= checkpoint -
 	// lookback).
 	seen map[string]time.Time
+	// undated holds the ids of shipped events without a usable insert_time.
+	undated idFIFO
 }
 
 func newV3Poller(a *OnePasswordAdapter, ctx context.Context) *v3Poller {
@@ -208,7 +217,6 @@ func (p *v3Poller) pollOnce() bool {
 
 	latest := p.checkpoint
 	pageTokens := map[string]struct{}{}
-	undated := map[string]struct{}{}
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -232,11 +240,19 @@ func (p *v3Poller) pollOnce() bool {
 				}
 			}
 			if !known {
-				// No usable insert_time: re-stamp the id with the checkpoint
-				// of every query that returns it (see below), so it is only
-				// forgotten once a query no longer returns it.
-				undated[id] = struct{}{}
-				inserted = latest
+				// No usable insert_time: nothing tells when a query stops
+				// returning it, so its id goes in a separate set that time
+				// based pruning never touches.
+				if p.undated.has(id) {
+					continue
+				}
+				if !p.ship(ev) {
+					return false
+				}
+				if p.undated.add(id, a.v3.maxUndated) {
+					p.warn(fmt.Sprintf("1password v3: more than %d events without insert_time; forgetting the oldest, which may be shipped again", a.v3.maxUndated))
+				}
+				continue
 			}
 			if _, dup := p.seen[id]; dup {
 				continue
@@ -249,9 +265,8 @@ func (p *v3Poller) pollOnce() bool {
 		if len(p.seen) > a.v3.maxSeenIDs {
 			// Very large query: keep memory bounded by forgetting ids far
 			// below the newest event of this query. Only a restart of this
-			// same query after a failure could return them again. Undated
-			// ids are kept: their real insert time is unknown.
-			p.prune(latest.Add(-a.v3.lookback), undated)
+			// same query after a failure could return them again.
+			p.prune(latest.Add(-a.v3.lookback))
 		}
 
 		if page.NextPageToken == "" {
@@ -271,13 +286,33 @@ func (p *v3Poller) pollOnce() bool {
 	}
 
 	p.checkpoint = latest
-	// Every undated id was shipped or already known by this query. Stamp it
-	// even if a mid-query prune dropped it: it may still be returned by the
-	// next query.
-	for id := range undated {
-		p.seen[id] = p.checkpoint
+	p.prune(p.checkpoint.Add(-a.v3.lookback))
+	return true
+}
+
+// idFIFO is a bounded set of ids that forgets the oldest when full.
+type idFIFO struct {
+	ids   map[string]struct{}
+	order []string
+}
+
+func (f *idFIFO) has(id string) bool {
+	_, ok := f.ids[id]
+	return ok
+}
+
+// add records id and reports whether an older id had to be forgotten.
+func (f *idFIFO) add(id string, max int) bool {
+	if f.ids == nil {
+		f.ids = map[string]struct{}{}
 	}
-	p.prune(p.checkpoint.Add(-a.v3.lookback), nil)
+	f.ids[id] = struct{}{}
+	f.order = append(f.order, id)
+	if len(f.order) <= max {
+		return false
+	}
+	delete(f.ids, f.order[0])
+	f.order = f.order[1:]
 	return true
 }
 
@@ -320,11 +355,8 @@ func readBody(r io.Reader, limit int64) ([]byte, error) {
 
 // prune forgets ids inserted before the cutoff: no query can return them
 // again.
-func (p *v3Poller) prune(cutoff time.Time, keep map[string]struct{}) {
+func (p *v3Poller) prune(cutoff time.Time) {
 	for id, t := range p.seen {
-		if _, k := keep[id]; k {
-			continue
-		}
 		if t.Before(cutoff) {
 			delete(p.seen, id)
 		}
@@ -426,18 +458,18 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 				continue
 			}
 			if resp.StatusCode == http.StatusUnauthorized {
-				p.fail(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", p.describeAPIError(body)))
+				p.fail(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", describeAPIError(body)))
 			} else {
 				p.fail(errors.New("1password v3 audit events: access denied (403) even with a new access token; check that the OAuth application has the \"View audit events\" (audit-events.view) scope and that account is \"-\" or the ID of the account that owns the application"))
 			}
 			return nil, false
 
 		case resp.StatusCode == http.StatusForbidden:
-			p.fail(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", p.describeAPIError(body), a.conf.account()))
+			p.fail(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", describeAPIError(body), a.conf.account()))
 			return nil, false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, p.describeAPIError(body)))
+			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", statusText(resp.StatusCode), describeAPIError(body)))
 			return nil, false
 		}
 	}
@@ -515,15 +547,15 @@ func (p *v3Poller) token() (string, bool) {
 			continue
 
 		case http.StatusUnauthorized:
-			p.fail(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", p.describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", describeOAuthError(body)))
 			return "", false
 
 		case http.StatusBadRequest:
-			p.fail(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", p.describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", describeOAuthError(body)))
 			return "", false
 
 		default:
-			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, p.describeOAuthError(body)))
+			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", statusText(resp.StatusCode), describeOAuthError(body)))
 			return "", false
 		}
 	}
@@ -571,9 +603,10 @@ func (p *v3Poller) redact(s string) string {
 	if conf.ClientID != "" || conf.ClientSecret != "" {
 		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(conf.ClientID+":"+conf.ClientSecret)))
 	}
-	for _, sec := range p.issued {
-		secrets = append(secrets, sec)
-	}
+	secrets = append(secrets, p.issued...)
+	// Longest first, so a secret that is a prefix of another cannot leave
+	// the other's suffix behind.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	for _, sec := range secrets {
 		if sec != "" {
 			s = strings.ReplaceAll(s, sec, "[REDACTED]")
@@ -582,45 +615,39 @@ func (p *v3Poller) redact(s string) string {
 	return s
 }
 
+// reErrorCode matches the machine-readable error identifiers 1Password uses
+// (invalid_argument, permission_denied, invalid_client, ...).
+var reErrorCode = regexp.MustCompile(`^[a-z][a-z_]{0,63}$`)
+
 // describeAPIError renders an Events API error body ({code, message}) for a
-// log line. The decoded fields are redacted first, then bounded in size, so a
-// secret straddling the cut cannot survive as a prefix. Any other body is
-// not logged, only its size: raw text (from a proxy or a custom endpoint)
-// could echo credentials in an encoding redaction cannot recognise.
-func (p *v3Poller) describeAPIError(body []byte) string {
-	var e struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
-		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Code, e.Message)))
-	}
-	return describeUnparsed(body)
+// log line, and describeOAuthError an OAuth one ({error, ...}). Only the
+// machine-readable code is logged, and only when it is a plain identifier:
+// upstream free text (from 1Password, a proxy or a custom endpoint) could
+// echo request credentials in any encoding, so it never reaches the logs.
+// The log lines carry our own hint for every status instead.
+func describeAPIError(body []byte) string {
+	return describeErrorCode(body, "code")
 }
 
-// describeOAuthError renders an OAuth error body ({error,
-// error_description}) like describeAPIError.
-func (p *v3Poller) describeOAuthError(body []byte) string {
-	var e struct {
-		Error       string `json:"error"`
-		Description string `json:"error_description"`
-	}
-	if json.Unmarshal(body, &e) == nil && (e.Error != "" || e.Description != "") {
-		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Error, e.Description)))
-	}
-	return describeUnparsed(body)
+func describeOAuthError(body []byte) string {
+	return describeErrorCode(body, "error")
 }
 
-func describeUnparsed(body []byte) string {
+func describeErrorCode(body []byte, field string) string {
 	if len(body) == 0 {
 		return "(empty body)"
 	}
-	return fmt.Sprintf("(unrecognised %d byte body not logged)", len(body))
+	var e map[string]interface{}
+	if json.Unmarshal(body, &e) == nil {
+		if code, ok := e[field].(string); ok && reErrorCode.MatchString(code) {
+			return code
+		}
+	}
+	return fmt.Sprintf("(%d byte body not logged)", len(body))
 }
 
-func truncate(s string) string {
-	if len(s) > maxErrorBodyLog {
-		return s[:maxErrorBodyLog] + "..."
-	}
-	return s
+// statusText is the status line to log: the code and Go's own text for it,
+// never the server-provided reason phrase.
+func statusText(code int) string {
+	return fmt.Sprintf("%d %s", code, http.StatusText(code))
 }
