@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,14 @@ type OnePasswordAdapter struct {
 	endpoint     string
 	pollInterval time.Duration
 
+	// mode selects the legacy Events API or the Events API v3.
+	mode apiMode
+	// v3 holds the v3 timings (overridable in tests) and v3 state that only
+	// the single v3 poller goroutine touches.
+	v3 v3Timings
+	// v3state is the v3 poller's state, kept for inspection once stopped.
+	v3state *v3Poller
+
 	chStopped chan struct{}
 	wgSenders sync.WaitGroup
 	doStop    *utils.Event
@@ -68,16 +77,41 @@ type OnePasswordAdapter struct {
 
 type OnePasswordConfig struct {
 	ClientOptions uspclient.ClientOptions `json:"client_options" yaml:"client_options"`
-	Token         string                  `json:"token" yaml:"token"`
-	Endpoint      string                  `json:"endpoint" yaml:"endpoint"`
+	// Token is a legacy Events API (v1/v2) bearer token. Setting it selects
+	// the legacy mode.
+	Token string `json:"token" yaml:"token"`
+	// Endpoint is a region key (business, enterprise, ca, eu) or an https://
+	// base URL. Required in both modes.
+	Endpoint string `json:"endpoint" yaml:"endpoint"`
+	// ClientID and ClientSecret are the client credentials of a 1Password
+	// OAuth application with the "View audit events" scope. Setting them
+	// selects the Events API v3 mode.
+	ClientID     string `json:"client_id" yaml:"client_id"`
+	ClientSecret string `json:"client_secret" yaml:"client_secret"`
+	// Account is the 1Password account ID to read events from in v3 mode.
+	// Defaults to "-", the account that owns the OAuth application.
+	Account string `json:"account" yaml:"account"`
 }
+
+// apiMode is which 1Password Events API the adapter talks to.
+type apiMode int
+
+const (
+	modeLegacy apiMode = iota
+	modeV3
+)
+
+// defaultAccount selects the account that owns the OAuth application.
+const defaultAccount = "-"
+
+var reAccount = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 
 func (c *OnePasswordConfig) Validate() error {
 	if err := c.ClientOptions.Validate(); err != nil {
 		return fmt.Errorf("client_options: %v", err)
 	}
-	if c.Token == "" {
-		return errors.New("missing token")
+	if _, err := c.mode(); err != nil {
+		return err
 	}
 	if c.Endpoint == "" {
 		return errors.New("missing endpoint")
@@ -89,50 +123,128 @@ func (c *OnePasswordConfig) Validate() error {
 	return nil
 }
 
+// mode works out which API the config selects and checks the credential
+// fields for that mode.
+func (c *OnePasswordConfig) mode() (apiMode, error) {
+	hasOAuth := c.ClientID != "" || c.ClientSecret != ""
+	if hasOAuth && c.Token != "" {
+		return 0, errors.New("set either token (legacy Events API) or client_id/client_secret (Events API v3), not both")
+	}
+	if hasOAuth {
+		if c.ClientID == "" {
+			return 0, errors.New("missing client_id (required with client_secret for the Events API v3)")
+		}
+		if c.ClientSecret == "" {
+			return 0, errors.New("missing client_secret (required with client_id for the Events API v3)")
+		}
+		if c.Account != "" && c.Account != defaultAccount && !reAccount.MatchString(c.Account) {
+			return 0, fmt.Errorf("invalid account: must be %q or a 1Password account ID (letters and digits only)", defaultAccount)
+		}
+		return modeV3, nil
+	}
+	if c.Account != "" {
+		return 0, errors.New("account is only used with client_id/client_secret (Events API v3)")
+	}
+	if c.Token == "" {
+		return 0, errors.New("missing credentials: set client_id and client_secret (Events API v3) or token (legacy Events API)")
+	}
+	return modeLegacy, nil
+}
+
+// account returns the account path segment for v3 requests.
+func (c *OnePasswordConfig) account() string {
+	if c.Account == "" {
+		return defaultAccount
+	}
+	return c.Account
+}
+
 func NewOnePasswordpAdapter(ctx context.Context, conf OnePasswordConfig) (*OnePasswordAdapter, chan struct{}, error) {
-	var err error
-	a := &OnePasswordAdapter{
-		conf:         conf,
-		ctx:          context.Background(),
-		doStop:       utils.NewEvent(),
-		pollInterval: defaultPollInterval,
-	}
-
-	if strings.HasPrefix(conf.Endpoint, "https://") {
-		a.endpoint = conf.Endpoint
-	} else if v, ok := URL[conf.Endpoint]; ok {
-		a.endpoint = v
-	} else {
-		return nil, nil, fmt.Errorf("not a valid api endpoint: %s", conf.Endpoint)
-	}
-
-	a.uspClient, err = uspclient.NewClient(ctx, conf.ClientOptions)
+	mode, err := conf.mode()
 	if err != nil {
 		return nil, nil, err
 	}
+	a := newAdapter(conf, mode)
 
-	a.httpClient = &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			Dial: (&net.Dialer{
-				Timeout: 10 * time.Second,
-			}).Dial,
-		},
+	if err := a.resolveEndpoint(); err != nil {
+		return nil, nil, err
 	}
 
+	uspClient, err := uspclient.NewClient(ctx, conf.ClientOptions)
+	if err != nil {
+		return nil, nil, err
+	}
+	a.uspClient = uspClient
+
+	// Clone the default transport so HTTPS_PROXY / NO_PROXY are honoured
+	// (a bare http.Transport has no Proxy func and ignores them).
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	// Stay on HTTP/1.1 like the previous transport (a custom dialer used to
+	// disable HTTP/2).
+	tr.ForceAttemptHTTP2 = false
+	a.httpClient = &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+	}
+
+	a.start()
+
+	return a, a.chStopped, nil
+}
+
+// newAdapter builds an adapter with its default timings. The caller wires the
+// USP client and the HTTP client, then calls start().
+func newAdapter(conf OnePasswordConfig, mode apiMode) *OnePasswordAdapter {
+	return &OnePasswordAdapter{
+		conf:         conf,
+		mode:         mode,
+		ctx:          context.Background(),
+		doStop:       utils.NewEvent(),
+		pollInterval: defaultPollInterval,
+		v3:           defaultV3Timings(),
+	}
+}
+
+// resolveEndpoint turns the configured endpoint into the base URL of the
+// selected API.
+func (a *OnePasswordAdapter) resolveEndpoint() error {
+	if a.mode == modeV3 {
+		base, err := v3BaseURL(a.conf.Endpoint)
+		if err != nil {
+			return err
+		}
+		a.endpoint = base
+		return nil
+	}
+	if strings.HasPrefix(a.conf.Endpoint, "https://") {
+		a.endpoint = a.conf.Endpoint
+	} else if v, ok := URL[a.conf.Endpoint]; ok {
+		a.endpoint = v
+	} else {
+		return fmt.Errorf("not a valid api endpoint: %s", a.conf.Endpoint)
+	}
+	return nil
+}
+
+// start launches the polling goroutines for the selected mode.
+func (a *OnePasswordAdapter) start() {
 	a.chStopped = make(chan struct{})
 
-	a.wgSenders.Add(3)
-	go a.fetchEvents(auditURL)
-	go a.fetchEvents(itemsURL)
-	go a.fetchEvents(usersURL)
+	if a.mode == modeV3 {
+		a.wgSenders.Add(1)
+		go a.pollV3()
+	} else {
+		a.wgSenders.Add(3)
+		go a.fetchEvents(auditURL)
+		go a.fetchEvents(itemsURL)
+		go a.fetchEvents(usersURL)
+	}
 
 	go func() {
 		a.wgSenders.Wait()
 		close(a.chStopped)
 	}()
-
-	return a, a.chStopped, nil
 }
 
 func (a *OnePasswordAdapter) Close() error {

@@ -1,0 +1,500 @@
+package usp_1password
+
+// Events API v3 support.
+//
+// Reference: https://www.1password.dev/events-api/v3/conventions.md
+//
+// v3 uses OAuth 2.0 client credentials: the adapter exchanges client_id and
+// client_secret (HTTP Basic) for a 15 minute bearer token at
+// POST {base}/v1/oauth/token, then reads a single stream holding every event
+// category from GET {base}/v3/accounts/{account}/audit-events.
+//
+// Polling follows the documented continuous-polling flow: each poll starts a
+// query at start_time (exclusive, compared with insert_time), follows
+// next_page_token until it is empty, and only then advances the checkpoint to
+// the latest insert_time processed. Because start_time is exclusive, and
+// because an event can become searchable slightly after a poll that already
+// passed its insert_time, each query starts `lookback` before the checkpoint
+// and events already shipped are skipped by `id`.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/refractionPOINT/go-uspclient"
+	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/utils"
+)
+
+const (
+	v3TokenPath   = "/v1/oauth/token"
+	v3MaxPageSize = "1000"
+	v3UserAgent   = "LimaCharlie-USP-Adapter/1.0"
+	// maxErrorBodyLog bounds how much of an error body ends up in a log line.
+	maxErrorBodyLog = 512
+)
+
+// V3URL maps each region key to its Events API v3 base URL.
+var V3URL = map[string]string{
+	"business":   "https://api.1password.com",
+	"enterprise": "https://api.ent.1password.com",
+	"ca":         "https://api.1password.ca",
+	"eu":         "https://api.1password.eu",
+}
+
+// v3Timings holds the v3 durations and limits. Tests shrink them so nothing
+// waits real time.
+type v3Timings struct {
+	// lookback is how far before the checkpoint each query starts, so that
+	// events sharing the checkpoint's insert_time (start_time is exclusive)
+	// and events that became searchable late are not lost.
+	lookback time.Duration
+	// pageDelay paces requests within one query. The rate limit (600/min,
+	// 30,000/h) is shared by every integration on the 1Password account.
+	pageDelay time.Duration
+	// tokenRefreshMargin renews the access token this long before it
+	// expires.
+	tokenRefreshMargin time.Duration
+	// defaultRetryAfter is the wait after a 429 without a usable Retry-After.
+	defaultRetryAfter time.Duration
+	// maxRetryAfter caps a server-provided Retry-After.
+	maxRetryAfter time.Duration
+	// maxSeenIDs bounds the dedupe set while one query is being drained.
+	maxSeenIDs int
+	// now and wait are the clock and the interruptible sleep (returns true
+	// when the adapter is stopping).
+	now  func() time.Time
+	wait func(a *OnePasswordAdapter, d time.Duration) bool
+}
+
+func defaultV3Timings() v3Timings {
+	return v3Timings{
+		lookback:           time.Minute,
+		pageDelay:          250 * time.Millisecond,
+		tokenRefreshMargin: time.Minute,
+		defaultRetryAfter:  defaultPollInterval,
+		maxRetryAfter:      time.Hour,
+		maxSeenIDs:         200000,
+		now:                time.Now,
+		wait: func(a *OnePasswordAdapter, d time.Duration) bool {
+			return a.doStop.WaitFor(d)
+		},
+	}
+}
+
+// v3BaseURL resolves the configured endpoint into a v3 base URL. Region keys
+// and the legacy events.* hosts map to their api.* host; any other https://
+// URL is used as is.
+func v3BaseURL(endpoint string) (string, error) {
+	if v, ok := V3URL[endpoint]; ok {
+		return v, nil
+	}
+	if !strings.HasPrefix(endpoint, "https://") {
+		return "", fmt.Errorf("not a valid api endpoint: %s", endpoint)
+	}
+	trimmed := strings.TrimRight(endpoint, "/")
+	for key, legacy := range URL {
+		if strings.EqualFold(trimmed, legacy) {
+			return V3URL[key], nil
+		}
+	}
+	return trimmed, nil
+}
+
+// v3Poller is the state of the single v3 polling goroutine.
+type v3Poller struct {
+	a   *OnePasswordAdapter
+	ctx context.Context
+
+	accessToken string
+	tokenExpiry time.Time
+
+	// floor is when the adapter started: nothing older is ever requested,
+	// like the legacy mode which starts at "now".
+	floor time.Time
+	// checkpoint is the latest insert_time of a fully drained query.
+	checkpoint time.Time
+	// seen maps the id of each shipped event to its insert_time, for events
+	// that a later query can return again (insert_time >= checkpoint -
+	// lookback).
+	seen map[string]time.Time
+}
+
+func newV3Poller(a *OnePasswordAdapter, ctx context.Context) *v3Poller {
+	now := a.v3.now()
+	return &v3Poller{
+		a:          a,
+		ctx:        ctx,
+		floor:      now,
+		checkpoint: now,
+		seen:       map[string]time.Time{},
+	}
+}
+
+func (a *OnePasswordAdapter) pollV3() {
+	defer a.wgSenders.Done()
+	defer a.conf.ClientOptions.DebugLog("fetching of v3 audit events exiting")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		a.doStop.Wait()
+		cancel()
+	}()
+
+	p := newV3Poller(a, ctx)
+	a.v3state = p
+	a.conf.ClientOptions.DebugLog(fmt.Sprintf("requesting v3 audit events from %s starting now", a.endpoint))
+	for !a.doStop.WaitFor(a.pollInterval) {
+		if !p.pollOnce() {
+			return
+		}
+	}
+}
+
+// v3Page is one page of the audit events response.
+type v3Page struct {
+	Results       []json.RawMessage `json:"results"`
+	NextPageToken string            `json:"next_page_token"`
+}
+
+// pollOnce runs one query from the checkpoint and drains every page. It
+// returns false when the adapter must stop. On any failure the checkpoint is
+// kept, so the next tick restarts the query from it; already-shipped events
+// are skipped by id.
+func (p *v3Poller) pollOnce() bool {
+	a := p.a
+	start := p.checkpoint.Add(-a.v3.lookback)
+	if start.Before(p.floor) {
+		start = p.floor
+	}
+	params := url.Values{
+		"start_time":    {start.UTC().Format(time.RFC3339Nano)},
+		"max_page_size": {v3MaxPageSize},
+	}
+
+	latest := p.checkpoint
+	prevToken := ""
+	for {
+		page, ok := p.fetchPage(params)
+		if !ok {
+			return !a.doStop.IsSet()
+		}
+
+		for _, raw := range page.Results {
+			item, err := utils.UnmarshalCleanJSON(string(raw))
+			if err != nil {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3: skipping undecodable event: %v", err))
+				continue
+			}
+			ev := utils.Dict(item)
+			id, _ := ev.GetString("id")
+			inserted := p.checkpoint
+			if s, ok := ev.GetString("insert_time"); ok {
+				if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+					inserted = t
+					if t.After(latest) {
+						latest = t
+					}
+				}
+			}
+			if id != "" {
+				if _, dup := p.seen[id]; dup {
+					continue
+				}
+			}
+			if !p.ship(ev) {
+				return false
+			}
+			if id != "" {
+				p.seen[id] = inserted
+			}
+		}
+		if len(p.seen) > a.v3.maxSeenIDs {
+			// Very large query: keep memory bounded by forgetting ids far
+			// below the newest event of this query. Only a restart of this
+			// same query after a failure could return them again.
+			p.prune(latest.Add(-a.v3.lookback))
+		}
+
+		if page.NextPageToken == "" {
+			break
+		}
+		if page.NextPageToken == prevToken {
+			a.conf.ClientOptions.OnWarning("1password v3: next_page_token did not advance, retrying the query next tick")
+			return true
+		}
+		prevToken = page.NextPageToken
+		// The page token carries the original query settings; time bounds
+		// must not be sent with it.
+		params = url.Values{"page_token": {page.NextPageToken}}
+		if a.v3.wait(a, a.v3.pageDelay) {
+			return false
+		}
+	}
+
+	p.checkpoint = latest
+	p.prune(p.checkpoint.Add(-a.v3.lookback))
+	return true
+}
+
+// prune forgets ids inserted before the cutoff: no query can return them
+// again.
+func (p *v3Poller) prune(cutoff time.Time) {
+	for id, t := range p.seen {
+		if t.Before(cutoff) {
+			delete(p.seen, id)
+		}
+	}
+}
+
+// ship sends one event unmodified. It returns false when the adapter must
+// stop.
+func (p *v3Poller) ship(ev utils.Dict) bool {
+	a := p.a
+	tsMs := uint64(time.Now().UnixNano() / int64(time.Millisecond))
+	if s, ok := ev.GetString("create_time"); ok {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			tsMs = uint64(t.UnixNano() / int64(time.Millisecond))
+		}
+	}
+	msg := &protocol.DataMessage{
+		JsonPayload: ev,
+		TimestampMs: tsMs,
+	}
+	err := a.uspClient.Ship(msg, 10*time.Second)
+	if err == uspclient.ErrorBufferFull {
+		a.conf.ClientOptions.OnWarning("stream falling behind")
+		err = a.uspClient.Ship(msg, 1*time.Hour)
+	}
+	if err == nil {
+		return true
+	}
+	if err != uspclient.ErrorClosed {
+		a.conf.ClientOptions.OnError(fmt.Errorf("Ship(): %v", err))
+	}
+	a.doStop.Set()
+	return false
+}
+
+// fetchPage issues one audit events request, getting or renewing the access
+// token as needed. It waits out 429s and retries once with a new token after
+// a 401 or an empty-body 403 (an expired token). It returns false on any
+// other failure, after reporting it.
+func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
+	a := p.a
+	eventsURL := fmt.Sprintf("%s/v3/accounts/%s/audit-events?%s", a.endpoint, url.PathEscape(a.conf.account()), params.Encode())
+	renewed := false
+	for {
+		token, ok := p.token()
+		if !ok {
+			return nil, false
+		}
+		req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, eventsURL, nil)
+		if err != nil {
+			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3: building request: %v", err))
+			return nil, false
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", v3UserAgent)
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			if p.ctx.Err() == nil {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events request failed: %v", err))
+			}
+			return nil, false
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		switch {
+		case resp.StatusCode == http.StatusOK:
+			if readErr != nil {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events: reading response: %v", readErr))
+				return nil, false
+			}
+			page := &v3Page{}
+			if err := json.Unmarshal(body, page); err != nil {
+				a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: invalid json: %v", err))
+				return nil, false
+			}
+			return page, true
+
+		case resp.StatusCode == http.StatusTooManyRequests:
+			d := p.retryAfter(resp)
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events rate limited (429), waiting %s", d))
+			if a.v3.wait(a, d) {
+				return nil, false
+			}
+			continue
+
+		case resp.StatusCode == http.StatusUnauthorized,
+			resp.StatusCode == http.StatusForbidden && len(strings.TrimSpace(string(body))) == 0:
+			// An expired or revoked token: get a new one and retry once.
+			p.dropToken()
+			if !renewed {
+				renewed = true
+				continue
+			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", describeAPIError(body)))
+			} else {
+				a.conf.ClientOptions.OnError(errors.New("1password v3 audit events: access denied (403) even with a new access token; check that the OAuth application has the \"View audit events\" (audit-events.view) scope and that account is \"-\" or the ID of the account that owns the application"))
+			}
+			return nil, false
+
+		case resp.StatusCode == http.StatusForbidden:
+			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", describeAPIError(body), a.conf.account()))
+			return nil, false
+
+		default:
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, describeAPIError(body)))
+			return nil, false
+		}
+	}
+}
+
+func (p *v3Poller) dropToken() {
+	p.accessToken = ""
+	p.tokenExpiry = time.Time{}
+}
+
+// token returns a valid access token, requesting a new one when there is
+// none or the current one is about to expire.
+func (p *v3Poller) token() (string, bool) {
+	a := p.a
+	if p.accessToken != "" && a.v3.now().Before(p.tokenExpiry.Add(-a.v3.tokenRefreshMargin)) {
+		return p.accessToken, true
+	}
+	p.dropToken()
+
+	form := url.Values{"grant_type": {"client_credentials"}}.Encode()
+	for {
+		req, err := http.NewRequestWithContext(p.ctx, http.MethodPost, a.endpoint+v3TokenPath, strings.NewReader(form))
+		if err != nil {
+			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3: building token request: %v", err))
+			return "", false
+		}
+		req.SetBasicAuth(a.conf.ClientID, a.conf.ClientSecret)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", v3UserAgent)
+
+		requestedAt := a.v3.now()
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			if p.ctx.Err() == nil {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request failed: %v", err))
+			}
+			return "", false
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		switch resp.StatusCode {
+		case http.StatusOK:
+			if readErr != nil {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token response: %v", readErr))
+				return "", false
+			}
+			var tr struct {
+				AccessToken string `json:"access_token"`
+				ExpiresIn   int64  `json:"expires_in"`
+			}
+			if err := json.Unmarshal(body, &tr); err != nil || tr.AccessToken == "" {
+				a.conf.ClientOptions.OnError(errors.New("1password v3 token response has no access_token"))
+				return "", false
+			}
+			lifetime := time.Duration(tr.ExpiresIn) * time.Second
+			if lifetime <= 0 {
+				lifetime = 900 * time.Second
+			}
+			p.accessToken = tr.AccessToken
+			p.tokenExpiry = requestedAt.Add(lifetime)
+			return p.accessToken, true
+
+		case http.StatusTooManyRequests:
+			d := p.retryAfter(resp)
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request rate limited (429), waiting %s", d))
+			if a.v3.wait(a, d) {
+				return "", false
+			}
+			continue
+
+		case http.StatusUnauthorized:
+			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", describeOAuthError(body)))
+			return "", false
+
+		case http.StatusBadRequest:
+			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", describeOAuthError(body)))
+			return "", false
+
+		default:
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, describeOAuthError(body)))
+			return "", false
+		}
+	}
+}
+
+// retryAfter reads Retry-After (seconds or an HTTP date).
+func (p *v3Poller) retryAfter(resp *http.Response) time.Duration {
+	t := p.a.v3
+	d := t.defaultRetryAfter
+	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
+		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
+			d = time.Duration(secs) * time.Second
+		} else if at, err := http.ParseTime(v); err == nil {
+			d = at.Sub(t.now())
+		}
+	}
+	if d <= 0 {
+		d = time.Second
+	}
+	if d > t.maxRetryAfter {
+		d = t.maxRetryAfter
+	}
+	return d
+}
+
+// describeAPIError renders an Events API error body ({code, message}) for a
+// log line, bounded in size.
+func describeAPIError(body []byte) string {
+	var e struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
+		return truncate(fmt.Sprintf("%s: %s", e.Code, e.Message))
+	}
+	return truncate(strings.TrimSpace(string(body)))
+}
+
+// describeOAuthError renders an OAuth error body ({error,
+// error_description}) for a log line, bounded in size.
+func describeOAuthError(body []byte) string {
+	var e struct {
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
+	}
+	if json.Unmarshal(body, &e) == nil && (e.Error != "" || e.Description != "") {
+		return truncate(fmt.Sprintf("%s: %s", e.Error, e.Description))
+	}
+	return truncate(strings.TrimSpace(string(body)))
+}
+
+func truncate(s string) string {
+	if len(s) > maxErrorBodyLog {
+		return s[:maxErrorBodyLog] + "..."
+	}
+	return s
+}
