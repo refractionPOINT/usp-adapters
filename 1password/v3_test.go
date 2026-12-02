@@ -779,6 +779,16 @@ func TestLaunchMode_EmptyLegacyTokenStillStarts(t *testing.T) {
 	}
 }
 
+// The constructor itself launches a config with no credentials: it gets past
+// the mode selection and stops only at the endpoint check (which runs before
+// any USP connection), as it did before the v3 mode existed.
+func TestConstructor_EmptyConfigIsNotRefusedForCredentials(t *testing.T) {
+	_, _, err := NewOnePasswordpAdapter(t.Context(), OnePasswordConfig{Endpoint: "not-a-region"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a valid api endpoint")
+	assert.NotContains(t, err.Error(), "missing credentials")
+}
+
 // The empty-token legacy adapter polls exactly as before: it sends its
 // requests and 1Password refuses them.
 func TestLegacy_EmptyTokenPollsAndIsRefused(t *testing.T) {
