@@ -190,3 +190,32 @@ func TestReleaseBuildPublishesOnlyAfterEveryBuildAndSigningStep(t *testing.T) {
 		t.Fatal("no copy-* publish steps found")
 	}
 }
+
+// The Windows adapters get their version information and icon from a .syso
+// that windows-resources generates. A Windows build that starts before it has
+// finished links without it, silently.
+func TestWindowsAdapterBuildsWaitForResources(t *testing.T) {
+	b := loadReleaseBuild(t)
+
+	found := map[string]bool{"windows-resources": false, "build-win64": false, "build-win64-legacy": false}
+	for i, s := range b.Steps {
+		if _, ok := found[s.ID]; !ok {
+			continue
+		}
+		found[s.ID] = true
+		if s.ID == "windows-resources" {
+			if !strings.Contains(strings.Join(s.Args, " "), "windows_resources.sh $TAG_NAME") {
+				t.Errorf("windows-resources does not stamp the release tag: %v", s.Args)
+			}
+			continue
+		}
+		if !stepsBefore(b.Steps, i)["windows-resources"] {
+			t.Errorf("step %q does not wait for windows-resources", s.ID)
+		}
+	}
+	for id, ok := range found {
+		if !ok {
+			t.Errorf("step %q not found", id)
+		}
+	}
+}

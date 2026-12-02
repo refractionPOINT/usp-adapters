@@ -34,6 +34,16 @@ steps:
 # waitFor. The AIX build uses the parquet_unsupported.go stub and is not
 # Arrow-heavy, so it stays in wave 1.
 
+# Windows version information and icon, as a .syso that the Windows amd64
+# builds of the adapter link in (build_scripts/windows_resources.sh). Its file
+# name restricts it to that target, so the other builds, which share this
+# checkout, ignore it.
+- name: 'golang:1.27-bookworm'
+  id: windows-resources
+  entrypoint: 'bash'
+  args: ['./build_scripts/windows_resources.sh', '$TAG_NAME']
+  waitFor: ['get-github-keys']
+
 # Wave 1: docker-general + 3 cross-compiles (4 Arrow-heavy)
 - name: 'golang:1.27-bookworm'
   id: build-linux64
@@ -45,7 +55,7 @@ steps:
   env:
     - 'GOOS=windows'
     - 'GOARCH=amd64'
-  waitFor: ['get-github-keys']
+  waitFor: ['get-github-keys', 'windows-resources']
 - name: 'golang:1.27-bookworm'
   id: build-macos64
   args: ['go', 'build', '-v', '-ldflags=-X main.adapterVersion=$TAG_NAME', '-o', 'lc_adapter_macos_64_$TAG_NAME', './containers/general']
@@ -127,7 +137,7 @@ steps:
   env:
     - 'ADAPTER_VERSION=$TAG_NAME'
   allowFailure: true
-  waitFor: ['build-macosarm64', 'build-linuxarm', 'build-linuxarm64', 'build-solarisamd64']
+  waitFor: ['build-macosarm64', 'build-linuxarm', 'build-linuxarm64', 'build-solarisamd64', 'windows-resources']
 
 # Connectivity Tester
 - name: 'golang:1.27-bookworm'
