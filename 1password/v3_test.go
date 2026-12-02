@@ -72,6 +72,7 @@ type mockV3 struct {
 	failEventRequest   map[int]int // event request number (1-based) -> status
 	failFirstPageToken int         // status for the first request carrying a page_token
 	onPageFail         func()      // called when failFirstPageToken fires
+	failPageTokenAt    int         // the Nth page_token request (1-based) answers 503
 	failedAtQuery      int         // number of queries started when it fired
 	tokenGrantDisabled bool        // the app may not use client credentials
 	issueExpired       bool        // issued tokens are already expired
@@ -390,6 +391,10 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	if st, ok := m.failEventRequest[n]; ok {
 		writeAPIError(w, st, "internal", "injected failure")
+		return
+	}
+	if m.failPageTokenAt != 0 && q.Has("page_token") && len(m.pageRequests) == m.failPageTokenAt {
+		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "injected failure")
 		return
 	}
 	if m.failFirstPageToken != 0 && q.Has("page_token") {
@@ -1124,22 +1129,67 @@ func TestV3_RedactionBeforeTruncationAndEscapedForms(t *testing.T) {
 	a := newAdapter(OnePasswordConfig{ClientID: testClientID, ClientSecret: secret}, modeV3)
 	p := newV3Poller(a, t.Context())
 
-	// The secret straddles the 512 byte cut.
+	// The secret straddles the 512 byte cut, in both error shapes.
 	pad := strings.Repeat("x", maxErrorBodyLog-len("internal: ")-4)
-	body, err := json.Marshal(map[string]string{"code": "internal", "message": pad + secret + " trailing"})
+	apiBody, err := json.Marshal(map[string]string{"code": "internal", "message": pad + secret + " trailing"})
 	require.NoError(t, err)
-	out := p.describeAPIError(body)
-	assert.NotContains(t, out, secret[:4])
-
-	// A raw body that is not {code,message} and echoes the Basic header with
-	// "/" escaped.
-	escaped := strings.ReplaceAll(basic, "/", `\/`)
-	raw := []byte(`{"echo":{"Authorization":"Basic ` + escaped + `"}}`)
-	for _, out := range []string{p.describeAPIError(raw), p.describeOAuthError(raw)} {
-		assert.NotContains(t, out, escaped)
-		assert.NotContains(t, out, basic)
-		assert.Contains(t, out, "[REDACTED]")
+	oauthBody, err := json.Marshal(map[string]string{"error": "internal", "error_description": pad + secret + " trailing"})
+	require.NoError(t, err)
+	for _, out := range []string{p.describeAPIError(apiBody), p.describeOAuthError(oauthBody)} {
+		assert.NotContains(t, out, secret[:4])
+		assert.Contains(t, out, "x[RED...", "redacted first, then cut")
 	}
+
+	// A structured message is decoded before redaction, so JSON escapes of
+	// the Basic value are matched.
+	bs := `\`
+	for _, esc := range []string{bs + "/", bs + "u002f", bs + "u002F"} {
+		escaped := strings.ReplaceAll(basic, "/", esc)
+		body := []byte(`{"code":"internal","message":"echo Basic ` + escaped + `"}`)
+		out := p.describeAPIError(body)
+		assert.NotContains(t, out, basic, esc)
+		assert.Contains(t, out, "[REDACTED]", esc)
+	}
+
+	// Any other body is never logged, whatever encoding it uses.
+	for _, esc := range []string{"/", bs + "/", bs + "u002f", bs + "u002B"} {
+		escaped := strings.ReplaceAll(basic, "/", esc)
+		raw := []byte(`{"echo":{"Authorization":"Basic ` + escaped + `"}}`)
+		for _, out := range []string{p.describeAPIError(raw), p.describeOAuthError(raw)} {
+			assert.NotContains(t, out, "Basic", esc)
+			assert.Contains(t, out, "not logged", esc)
+		}
+	}
+	assert.Equal(t, "(empty body)", p.describeAPIError(nil))
+}
+
+func TestV3_UndatedEventSurvivesMidQueryPrune(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 2
+	// Page 3 of the first query fails, so the query restarts after the cap
+	// prune that ran after page 2.
+	mock.failPageTokenAt = 2
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.maxSeenIDs = 2 })
+
+	// Page 1: A, B. Page 2: M (no insert_time; the mock files it two hours
+	// later) and N one second after it. Page 3: O. The cap prune after page
+	// 2 forgets everything older than N - 1m; M's provisional stamp is B's
+	// time, so without keeping undated ids the restarted query ships M again.
+	// (A and B may ship twice: that is the documented cost of the cap when a
+	// query fails part way.)
+	t0 := h.at(time.Hour)
+	mAt := t0.Add(2 * time.Hour)
+	nAt := mAt.Add(time.Second)
+	oAt := nAt.Add(time.Second)
+	undated := mockV3Event{id: "M", insert: mAt, raw: fmt.Sprintf(`{"id":"M","create_time":%q,"category":"report","action":"report.view"}`, mAt.UTC().Format(time.RFC3339Nano))}
+	mock.addEvents(v3Event("A", t0, t0), v3Event("B", t0.Add(time.Second), t0.Add(time.Second)), undated, v3Event("N", nAt, nAt), v3Event("O", oAt, oAt))
+	waitFor(t, func() bool { return h.shippedIDs()["O"] >= 1 }, 5*time.Second, "O shipped")
+	h.waitQueries(3)
+	got := h.shippedIDs()
+	for _, id := range []string{"M", "N", "O"} {
+		assert.Equalf(t, 1, got[id], "%s shipped %d times", id, got[id])
+	}
+	h.assertNoViolations()
 }
 
 func TestV3_UndatedEventNotReshippedAfterCheckpointJump(t *testing.T) {

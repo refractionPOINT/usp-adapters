@@ -208,7 +208,7 @@ func (p *v3Poller) pollOnce() bool {
 
 	latest := p.checkpoint
 	pageTokens := map[string]struct{}{}
-	undated := []string{}
+	undated := map[string]struct{}{}
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -235,7 +235,7 @@ func (p *v3Poller) pollOnce() bool {
 				// No usable insert_time: re-stamp the id with the checkpoint
 				// of every query that returns it (see below), so it is only
 				// forgotten once a query no longer returns it.
-				undated = append(undated, id)
+				undated[id] = struct{}{}
 				inserted = latest
 			}
 			if _, dup := p.seen[id]; dup {
@@ -249,8 +249,9 @@ func (p *v3Poller) pollOnce() bool {
 		if len(p.seen) > a.v3.maxSeenIDs {
 			// Very large query: keep memory bounded by forgetting ids far
 			// below the newest event of this query. Only a restart of this
-			// same query after a failure could return them again.
-			p.prune(latest.Add(-a.v3.lookback))
+			// same query after a failure could return them again. Undated
+			// ids are kept: their real insert time is unknown.
+			p.prune(latest.Add(-a.v3.lookback), undated)
 		}
 
 		if page.NextPageToken == "" {
@@ -270,12 +271,13 @@ func (p *v3Poller) pollOnce() bool {
 	}
 
 	p.checkpoint = latest
-	for _, id := range undated {
-		if _, ok := p.seen[id]; ok {
-			p.seen[id] = p.checkpoint
-		}
+	// Every undated id was shipped or already known by this query. Stamp it
+	// even if a mid-query prune dropped it: it may still be returned by the
+	// next query.
+	for id := range undated {
+		p.seen[id] = p.checkpoint
 	}
-	p.prune(p.checkpoint.Add(-a.v3.lookback))
+	p.prune(p.checkpoint.Add(-a.v3.lookback), nil)
 	return true
 }
 
@@ -318,8 +320,11 @@ func readBody(r io.Reader, limit int64) ([]byte, error) {
 
 // prune forgets ids inserted before the cutoff: no query can return them
 // again.
-func (p *v3Poller) prune(cutoff time.Time) {
+func (p *v3Poller) prune(cutoff time.Time, keep map[string]struct{}) {
 	for id, t := range p.seen {
+		if _, k := keep[id]; k {
+			continue
+		}
 		if t.Before(cutoff) {
 			delete(p.seen, id)
 		}
@@ -560,13 +565,7 @@ func (p *v3Poller) fail(err error) {
 	p.a.conf.ClientOptions.OnError(errors.New(p.redact(err.Error())))
 }
 
-// jsonEscapes undoes the JSON escapes that encoders may apply to characters
-// of a base64 value or a token (PHP escapes "/" as "\/" by default), so an
-// echoed secret is still recognised in raw, unparsed error text.
-var jsonEscapes = strings.NewReplacer(`\/`, "/", `/`, "/", `/`, "/", `+`, "+", `+`, "+", `=`, "=", `=`, "=")
-
 func (p *v3Poller) redact(s string) string {
-	s = jsonEscapes.Replace(s)
 	conf := p.a.conf
 	secrets := []string{p.accessToken, conf.ClientSecret}
 	if conf.ClientID != "" || conf.ClientSecret != "" {
@@ -584,8 +583,10 @@ func (p *v3Poller) redact(s string) string {
 }
 
 // describeAPIError renders an Events API error body ({code, message}) for a
-// log line: redacted first, then bounded in size, so a secret straddling the
-// cut cannot survive as a prefix.
+// log line. The decoded fields are redacted first, then bounded in size, so a
+// secret straddling the cut cannot survive as a prefix. Any other body is
+// not logged, only its size: raw text (from a proxy or a custom endpoint)
+// could echo credentials in an encoding redaction cannot recognise.
 func (p *v3Poller) describeAPIError(body []byte) string {
 	var e struct {
 		Code    string `json:"code"`
@@ -594,11 +595,11 @@ func (p *v3Poller) describeAPIError(body []byte) string {
 	if json.Unmarshal(body, &e) == nil && (e.Code != "" || e.Message != "") {
 		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Code, e.Message)))
 	}
-	return truncate(p.redact(strings.TrimSpace(string(body))))
+	return describeUnparsed(body)
 }
 
 // describeOAuthError renders an OAuth error body ({error,
-// error_description}) for a log line, redacted then bounded in size.
+// error_description}) like describeAPIError.
 func (p *v3Poller) describeOAuthError(body []byte) string {
 	var e struct {
 		Error       string `json:"error"`
@@ -607,7 +608,14 @@ func (p *v3Poller) describeOAuthError(body []byte) string {
 	if json.Unmarshal(body, &e) == nil && (e.Error != "" || e.Description != "") {
 		return truncate(p.redact(fmt.Sprintf("%s: %s", e.Error, e.Description)))
 	}
-	return truncate(p.redact(strings.TrimSpace(string(body))))
+	return describeUnparsed(body)
+}
+
+func describeUnparsed(body []byte) string {
+	if len(body) == 0 {
+		return "(empty body)"
+	}
+	return fmt.Sprintf("(unrecognised %d byte body not logged)", len(body))
 }
 
 func truncate(s string) string {
