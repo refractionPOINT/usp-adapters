@@ -84,6 +84,32 @@ deduplicated:
 Set the environment variable `USP_LOG_NO_DEDUP=1` to print every line
 unchanged.
 
+### Crash reports
+If the adapter crashes (an unrecovered panic or a fatal runtime error), the Go
+runtime prints the reason and the goroutine stack to stderr. The adapter also
+keeps a copy in a file, and the next time it starts it sends that report to
+LimaCharlie when it connects, so that crashes can be found and fixed.
+
+- A report holds the adapter version, the panic message, and the stack:
+  function names, source file and line, and call arguments as raw words. It
+  holds no configuration, credentials, environment variables or memory content.
+- It is at most 64 KB and is sent once. If a crash happens again before the
+  previous report was sent, only the latest is kept.
+- The files are kept in a `limacharlie-adapter` directory under the user's
+  cache directory (or next to the executable when there is none). Set
+  `USP_CRASH_DIR` to use another directory. In a container, point it at a
+  volume that survives a restart, otherwise the report is lost with the
+  container. The file names include a hash of the host name, so replicas
+  sharing a volume keep separate files; a pod whose host name changes on
+  restart (a Deployment, unlike a StatefulSet) will not find its previous
+  report.
+
+Set the environment variable `USP_NO_CRASH_REPORT=1` to turn this off: nothing
+is written and nothing is sent.
+
+Maintainers: [tools/crash_report](tools/crash_report/README.md) turns the
+reports the cloud received into a daily summary of which crashes are new.
+
 ### Multi-Adapter
 If running using a configuration file, it is possible to run multiple instances of the same adapter type within a single instance of the adapter
 process. To do this, simply make the config file multiple "documents" (in JSON or YAML format) within the same file, like:
@@ -116,6 +142,31 @@ Data sent via USP can be formatted in many different ways. Data is processed in 
 1. Built-in (in the cloud) LimaCharlie parsers that apply to specific `Platform` values (like `carbon_black`).
 1. The various "extractors" defined, like `EventTypePath`, `EventTimePath`, `SensorHostnamePath` and `SensorKeyPath`.
 1. Custom `Mappings` directives provided by the client.
+
+## Building
+
+`go build ./containers/general` is all a development build needs. The release
+builds add flags that make the binary several times smaller:
+
+```
+go build -trimpath -tags disable_grpc_modules -ldflags "-s -w" ./containers/general
+```
+
+- `-ldflags "-s -w"` leaves out the symbol table and the debugger information.
+  Panic and crash stack traces are unaffected: they come from tables the Go
+  runtime always keeps. The cost is that a debugger has no source-level
+  information for a release binary.
+- `-trimpath` records source files by their module path instead of the path
+  on the build machine.
+- `-tags disable_grpc_modules` drops the gRPC extras of the Google Cloud
+  Storage client (DirectPath and its xDS stack). The `gcs` adapter uses the
+  HTTP client, which does not need them. Remove the tag if an adapter ever
+  uses `storage.NewGRPCClient`.
+
+A dependency can cost far more than it looks: a package that builds a client
+for a whole API in a package-level variable links all of it, used or not (see
+`falconcloud/api_client.go`). When adding one, compare the size of
+`go build ./containers/general` before and after.
 
 ## Building a New Adapter Type
 

@@ -149,6 +149,11 @@ func printConfig(method string, c interface{}) {
 func main() {
 	log("starting")
 
+	// Installing or removing the service is not running the adapter.
+	if len(os.Args) < 2 || !(strings.HasPrefix(os.Args[1], "-install") || strings.HasPrefix(os.Args[1], "-remove")) {
+		initCrashReporting(os.Args[1:])
+	}
+
 	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "-") {
 		if err := serviceMode(os.Args[0], os.Args[1], os.Args[2:]); err != nil {
 			logError("service: %v", err)
@@ -632,6 +637,9 @@ func applyLogging(o uspclient.ClientOptions) uspclient.ClientOptions {
 	// launch paths apply this after decoding their configuration.
 	o.LivenessTimeout = 0
 	o.ReconnectTimeout = 0
+	// Every client of the process shares the report of a previous crash:
+	// the first one to connect delivers it.
+	o.CrashReport = pendingCrashReport
 	stats := &AdapterStats{
 		lastAck:          time.Now(),
 		lastBackPressure: time.Now(),

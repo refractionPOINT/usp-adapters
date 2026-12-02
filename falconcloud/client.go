@@ -14,10 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/refractionPOINT/go-uspclient"
 	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/falconcloud/internal/falconstream"
 	"github.com/refractionPOINT/usp-adapters/utils"
 
-	"github.com/crowdstrike/gofalcon/falcon"
-	"github.com/crowdstrike/gofalcon/falcon/client"
 	"github.com/crowdstrike/gofalcon/falcon/client/event_streams"
 	"github.com/crowdstrike/gofalcon/falcon/models"
 )
@@ -133,19 +132,15 @@ func (a *FalconCloudAdapter) convertStructToMap(obj interface{}) map[string]inte
 }
 
 func (a *FalconCloudAdapter) handleEvent(clientId string, clientSecret string) {
-	client, err := falcon.NewClient(&falcon.ApiConfig{
-		ClientId:     clientId,
-		ClientSecret: clientSecret,
-		Context:      a.ctx,
-	})
+	client, err := newFalconEventStreams(a.ctx, clientId, clientSecret)
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("falcon.NewClient(): %v", err))
+		a.conf.ClientOptions.OnError(fmt.Errorf("newFalconEventStreams(): %v", err))
 		return
 	}
 
 	jsonFormat := "json"
 	appName := newAppID()
-	response, err := client.EventStreams.ListAvailableStreamsOAuth2(&event_streams.ListAvailableStreamsOAuth2Params{
+	response, err := client.ListAvailableStreamsOAuth2(&event_streams.ListAvailableStreamsOAuth2Params{
 		AppID:   appName,
 		Format:  &jsonFormat,
 		Context: a.ctx,
@@ -155,8 +150,8 @@ func (a *FalconCloudAdapter) handleEvent(clientId string, clientSecret string) {
 		return
 	}
 
-	if err = falcon.AssertNoError(response.Payload.Errors); err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("falcon.AssertNoError(): %v", err))
+	if err = falconAPIError(response.Payload.Errors); err != nil {
+		a.conf.ClientOptions.OnError(fmt.Errorf("falconAPIError(): %v", err))
 		return
 	}
 
@@ -177,7 +172,7 @@ func (a *FalconCloudAdapter) handleEvent(clientId string, clientSecret string) {
 	wg.Wait()
 }
 
-func (a *FalconCloudAdapter) handleStream(client *client.CrowdStrikeAPISpecification, appName string, streamInfo *models.MainAvailableStreamV2) {
+func (a *FalconCloudAdapter) handleStream(client event_streams.ClientService, appName string, streamInfo *models.MainAvailableStreamV2) {
 	// A failed or ended feed stops sibling feeds too, allowing rediscovery.
 	defer a.cancel()
 	// If IsUsingOffset is true, use the offset, otherwise use 0
@@ -224,7 +219,7 @@ func (p *partitionStreams) RefreshActiveStreamSession(params *event_streams.Refr
 	return p.ClientService.RefreshActiveStreamSession(&copy, opts...)
 }
 
-func (a *FalconCloudAdapter) newStream(api *client.CrowdStrikeAPISpecification, appName string, info *models.MainAvailableStreamV2, offset uint64) (*falcon.StreamingHandle, error) {
+func (a *FalconCloudAdapter) newStream(api event_streams.ClientService, appName string, info *models.MainAvailableStreamV2, offset uint64) (*falconstream.StreamingHandle, error) {
 	if info == nil || info.RefreshActiveSessionURL == nil {
 		return nil, errors.New("missing stream refresh URL")
 	}
@@ -236,12 +231,13 @@ func (a *FalconCloudAdapter) newStream(api *client.CrowdStrikeAPISpecification, 
 	if err != nil || partition < 0 {
 		return nil, errors.New("invalid stream refresh partition")
 	}
-	scoped := *api
-	scoped.EventStreams = &partitionStreams{ClientService: api.EventStreams, partition: partition}
-	return falcon.NewStream(a.ctx, &scoped, appName, info, offset)
+	if api == nil {
+		return nil, errors.New("no API client provided")
+	}
+	return falconstream.NewStream(a.ctx, &partitionStreams{ClientService: api, partition: partition}, appName, info, offset)
 }
 
-func (a *FalconCloudAdapter) consumeStream(streamHandle *falcon.StreamingHandle, notBefore time.Time, ship func(*protocol.DataMessage, time.Duration) error) {
+func (a *FalconCloudAdapter) consumeStream(streamHandle *falconstream.StreamingHandle, notBefore time.Time, ship func(*protocol.DataMessage, time.Duration) error) {
 	events := streamHandle.Events
 	for {
 		select {

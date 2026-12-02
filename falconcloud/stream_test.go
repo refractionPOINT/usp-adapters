@@ -10,13 +10,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowdstrike/gofalcon/falcon"
-	"github.com/crowdstrike/gofalcon/falcon/client"
 	"github.com/crowdstrike/gofalcon/falcon/client/event_streams"
 	"github.com/crowdstrike/gofalcon/falcon/models"
 	"github.com/crowdstrike/gofalcon/falcon/models/streaming_models"
 	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/falconcloud/internal/falconstream"
 )
+
+// unusedStreams stands for the API in tests whose stream ends before its
+// session is due for a refresh.
+type unusedStreams struct{ event_streams.ClientService }
 
 type refreshRecorder struct {
 	event_streams.ClientService
@@ -63,7 +66,7 @@ func TestFeedFailureIsVisibleAndStops(t *testing.T) {
 				info := descriptor(server.URL+"?appId=app", 0)
 				lifetime := int64(3600)
 				info.RefreshActiveSessionInterval = &lifetime
-				a.handleStream(&client.CrowdStrikeAPISpecification{}, "app", info)
+				a.handleStream(unusedStreams{}, "app", info)
 			}()
 			select {
 			case err := <-errs:
@@ -86,7 +89,7 @@ func TestFeedFailureIsVisibleAndStops(t *testing.T) {
 }
 func TestClosedEventsPreservesFinalError(t *testing.T) {
 	a, errs := testAdapter(t)
-	stream := &falcon.StreamingHandle{Events: make(chan *streaming_models.EventItem), Errors: make(chan falcon.StreamingError, 1)}
+	stream := &falconstream.StreamingHandle{Events: make(chan *streaming_models.EventItem), Errors: make(chan falconstream.StreamingError, 1)}
 	close(stream.Events)
 	// Wait until the consumer has seen the closed Events channel before the
 	// error arrives. The adapter must continue waiting for that final error.
@@ -100,7 +103,7 @@ func TestClosedEventsPreservesFinalError(t *testing.T) {
 		t.Fatal("closed Events hid the final error")
 	case <-time.After(20 * time.Millisecond):
 	}
-	stream.Errors <- falcon.StreamingError{Fatal: true, Err: fmt.Errorf("feed ended")}
+	stream.Errors <- falconstream.StreamingError{Fatal: true, Err: fmt.Errorf("feed ended")}
 	close(stream.Errors)
 	select {
 	case <-done:
@@ -128,10 +131,11 @@ func TestEachStreamRefreshesItsDiscoveredPartition(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer server.Close()
+	// Both streams share one API service: each must still refresh its own
+	// partition.
 	recorder := &refreshRecorder{calls: make(chan int64, 16)}
-	api := &client.CrowdStrikeAPISpecification{EventStreams: recorder}
 	for _, partition := range []int64{0, 3} {
-		sh, err := a.newStream(api, "app", descriptor(server.URL+"?appId=app", partition), 0)
+		sh, err := a.newStream(recorder, "app", descriptor(server.URL+"?appId=app", partition), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,17 +152,14 @@ func TestEachStreamRefreshesItsDiscoveredPartition(t *testing.T) {
 			t.Fatalf("refresh partitions = %v, want 0 and 3", seen)
 		}
 	}
-	if api.EventStreams != recorder {
-		t.Fatal("shared API client changed")
-	}
 }
 
 func TestCancelledStreamDoesNotReportFailure(t *testing.T) {
 	for range 100 {
 		a, errs := testAdapter(t)
 		a.cancel()
-		stream := &falcon.StreamingHandle{Errors: make(chan falcon.StreamingError, 1)}
-		stream.Errors <- falcon.StreamingError{Fatal: true, Err: fmt.Errorf("streaming connection closed")}
+		stream := &falconstream.StreamingHandle{Errors: make(chan falconstream.StreamingError, 1)}
+		stream.Errors <- falconstream.StreamingError{Fatal: true, Err: fmt.Errorf("streaming connection closed")}
 		a.consumeStream(stream, time.Time{}, nil)
 		select {
 		case err := <-errs:
@@ -170,8 +171,8 @@ func TestCancelledStreamDoesNotReportFailure(t *testing.T) {
 
 func TestNonFatalStreamErrorKeepsConsuming(t *testing.T) {
 	a, errs := testAdapter(t)
-	stream := &falcon.StreamingHandle{Errors: make(chan falcon.StreamingError, 1), Events: make(chan *streaming_models.EventItem, 1)}
-	stream.Errors <- falcon.StreamingError{Err: fmt.Errorf("unusable event")}
+	stream := &falconstream.StreamingHandle{Errors: make(chan falconstream.StreamingError, 1), Events: make(chan *streaming_models.EventItem, 1)}
+	stream.Errors <- falconstream.StreamingError{Err: fmt.Errorf("unusable event")}
 	warnings := 0
 	a.conf.ClientOptions.OnWarning = func(string) { warnings++; stream.Events <- &streaming_models.EventItem{} }
 	shipped := false
@@ -212,7 +213,7 @@ func TestFailedFeedStopsOpenSibling(t *testing.T) {
 			info := descriptor(feed+"?appId=app", 0)
 			lifetime := int64(3600)
 			info.RefreshActiveSessionInterval = &lifetime
-			a.handleStream(&client.CrowdStrikeAPISpecification{}, "app", info)
+			a.handleStream(unusedStreams{}, "app", info)
 		}()
 	}
 	for range 2 {

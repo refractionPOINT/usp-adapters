@@ -1,0 +1,22 @@
+{
+  "FixedFileInfo": {
+    "FileFlagsMask": "3f",
+    "FileFlags": "00",
+    "FileOS": "040004",
+    "FileType": "01",
+    "FileSubType": "00"
+  },
+  "StringFileInfo": {
+    "CompanyName": "refractionPOINT",
+    "FileDescription": "LimaCharlie Adapter",
+    "InternalName": "lc_adapter.exe",
+    "OriginalFilename": "lc_adapter.exe",
+    "ProductName": "LimaCharlie Adapter"
+  },
+  "VarFileInfo": {
+    "Translation": {
+      "LangID": "0409",
+      "CharsetID": "04B0"
+    }
+  }
+}

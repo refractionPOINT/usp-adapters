@@ -190,3 +190,139 @@ func TestReleaseBuildPublishesOnlyAfterEveryBuildAndSigningStep(t *testing.T) {
 		t.Fatal("no copy-* publish steps found")
 	}
 }
+
+// The Windows adapters get their version information and icon from a .syso
+// that windows-resources generates. A Windows build that starts before it has
+// finished links without it, silently.
+func TestWindowsAdapterBuildsWaitForResources(t *testing.T) {
+	b := loadReleaseBuild(t)
+
+	found := map[string]bool{"windows-resources": false, "build-win64": false, "build-win64-legacy": false}
+	for i, s := range b.Steps {
+		if _, ok := found[s.ID]; !ok {
+			continue
+		}
+		found[s.ID] = true
+		if s.ID == "windows-resources" {
+			if !strings.Contains(strings.Join(s.Args, " "), "windows_resources.sh $TAG_NAME") {
+				t.Errorf("windows-resources does not stamp the release tag: %v", s.Args)
+			}
+			continue
+		}
+		if !stepsBefore(b.Steps, i)["windows-resources"] {
+			t.Errorf("step %q does not wait for windows-resources", s.ID)
+		}
+	}
+	for id, ok := range found {
+		if !ok {
+			t.Errorf("step %q not found", id)
+		}
+	}
+}
+
+// The macOS adapters get an embedded Info.plist from macos-infoplist, which
+// rewrites their headers. That has to happen after they are built and before
+// they are signed: done later, it would break the signature.
+func TestMacOSInfoPlistIsEmbeddedBeforeSigning(t *testing.T) {
+	b := loadReleaseBuild(t)
+
+	plistStep, signStep := -1, -1
+	for i, s := range b.Steps {
+		switch s.ID {
+		case "macos-infoplist":
+			plistStep = i
+		case "sign-binaries":
+			signStep = i
+		}
+	}
+	if plistStep < 0 || signStep < 0 {
+		t.Fatalf("steps not found: macos-infoplist=%d sign-binaries=%d", plistStep, signStep)
+	}
+	args := strings.Join(b.Steps[plistStep].Args, " ")
+	if !strings.Contains(args, "-version $TAG_NAME") {
+		t.Errorf("macos-infoplist does not stamp the release tag: %s", args)
+	}
+	// It runs the tool on the build machine: a GOOS here would cross-compile
+	// the tool itself.
+	if len(b.Steps[plistStep].Env) != 0 {
+		t.Errorf("macos-infoplist must not set a target platform: %v", b.Steps[plistStep].Env)
+	}
+	before := stepsBefore(b.Steps, plistStep)
+	signed := strings.Join(b.Steps[signStep].Args, " ")
+	for build, binary := range map[string]string{
+		"build-macos64":    "lc_adapter_macos_64_$TAG_NAME",
+		"build-macosarm64": "lc_adapter_macos_arm64_$TAG_NAME",
+	} {
+		if !before[build] {
+			t.Errorf("macos-infoplist does not wait for %s", build)
+		}
+		if !strings.Contains(args, binary) {
+			t.Errorf("macos-infoplist does not process %s", binary)
+		}
+		if !strings.Contains(signed, binary) {
+			t.Errorf("sign-binaries does not sign %s", binary)
+		}
+	}
+	if !stepsBefore(b.Steps, signStep)["macos-infoplist"] {
+		t.Error("sign-binaries does not wait for macos-infoplist")
+	}
+}
+
+// Every build of the adapter that we ship or check carries the flags that
+// keep it small (see the README's "Building" section). A build line added
+// without them would ship a binary several times larger.
+func TestAdapterBuildsCarrySizeFlags(t *testing.T) {
+	for _, file := range []string{"../cloudbuild_release.yaml", "../cloudbuild_general.yaml"} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		var b releaseBuild
+		if err := yaml.Unmarshal(data, &b); err != nil {
+			t.Fatalf("parsing %s: %v", file, err)
+		}
+		builds := 0
+		for _, s := range b.Steps {
+			if len(s.Args) < 2 || s.Args[0] != "go" || s.Args[1] != "build" {
+				continue
+			}
+			builds++
+			args := strings.Join(s.Args, " ")
+			want := []string{"-trimpath", "-ldflags=-s -w"}
+			if strings.HasSuffix(args, "./containers/general") && strings.Contains(args, "lc_adapter_") {
+				want = append(want, "-tags=disable_grpc_modules")
+			}
+			for _, flag := range want {
+				if !strings.Contains(args, flag) {
+					t.Errorf("%s: step %q builds without %s", file, s.ID, flag)
+				}
+			}
+			// The output name says which program it is: a connectivity
+			// tester built from the adapter's package would be the whole
+			// adapter under the wrong name, and without its flags.
+			isAdapterName := strings.Contains(args, "lc_adapter_")
+			isAdapterPkg := strings.HasSuffix(args, "./containers/general")
+			if isAdapterName != isAdapterPkg {
+				t.Errorf("%s: step %q builds %s under a name of the other program", file, s.ID, s.Args[len(s.Args)-1])
+			}
+		}
+		if builds < 20 {
+			t.Errorf("%s: found %d go build steps, expected the adapter and connectivity builds", file, builds)
+		}
+	}
+
+	for file, want := range map[string][]string{
+		"../containers/general/Dockerfile": {"-trimpath", "-tags disable_grpc_modules", `-ldflags "-s -w `},
+		"build_windows_legacy.sh":          {"-trimpath", "-tags disable_grpc_modules", "ldflags='-s -w'"},
+	} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		for _, flag := range want {
+			if !strings.Contains(string(data), flag) {
+				t.Errorf("%s builds without %s", file, flag)
+			}
+		}
+	}
+}
