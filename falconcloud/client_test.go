@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowdstrike/gofalcon/falcon"
 	"github.com/crowdstrike/gofalcon/falcon/models/streaming_models"
 	uspclient "github.com/refractionPOINT/go-uspclient"
 	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/falconcloud/internal/falconstream"
 )
 
 func TestFailedShipStopsConsumingStream(t *testing.T) {
@@ -16,7 +16,7 @@ func TestFailedShipStopsConsumingStream(t *testing.T) {
 	defer cancel()
 	a := &FalconCloudAdapter{ctx: ctx}
 	a.conf.ClientOptions.OnError = func(error) {}
-	stream := &falcon.StreamingHandle{Events: make(chan *streaming_models.EventItem, 2)}
+	stream := &falconstream.StreamingHandle{Events: make(chan *streaming_models.EventItem, 2)}
 	stream.Events <- &streaming_models.EventItem{}
 	stream.Events <- &streaming_models.EventItem{}
 	calls := 0
@@ -37,7 +37,7 @@ func TestBufferPressureRetriesSameEvent(t *testing.T) {
 	defer cancel()
 	a := &FalconCloudAdapter{ctx: ctx, writeTimeout: time.Second}
 	a.conf.ClientOptions.OnWarning = func(string) {}
-	stream := &falcon.StreamingHandle{Events: make(chan *streaming_models.EventItem, 1)}
+	stream := &falconstream.StreamingHandle{Events: make(chan *streaming_models.EventItem, 1)}
 	stream.Events <- &streaming_models.EventItem{}
 	close(stream.Events)
 	calls := 0
