@@ -219,3 +219,51 @@ func TestWindowsAdapterBuildsWaitForResources(t *testing.T) {
 		}
 	}
 }
+
+// The macOS adapters get an embedded Info.plist from macos-infoplist, which
+// rewrites their headers. That has to happen after they are built and before
+// they are signed: done later, it would break the signature.
+func TestMacOSInfoPlistIsEmbeddedBeforeSigning(t *testing.T) {
+	b := loadReleaseBuild(t)
+
+	plistStep, signStep := -1, -1
+	for i, s := range b.Steps {
+		switch s.ID {
+		case "macos-infoplist":
+			plistStep = i
+		case "sign-binaries":
+			signStep = i
+		}
+	}
+	if plistStep < 0 || signStep < 0 {
+		t.Fatalf("steps not found: macos-infoplist=%d sign-binaries=%d", plistStep, signStep)
+	}
+	args := strings.Join(b.Steps[plistStep].Args, " ")
+	if !strings.Contains(args, "-version $TAG_NAME") {
+		t.Errorf("macos-infoplist does not stamp the release tag: %s", args)
+	}
+	// It runs the tool on the build machine: a GOOS here would cross-compile
+	// the tool itself.
+	if len(b.Steps[plistStep].Env) != 0 {
+		t.Errorf("macos-infoplist must not set a target platform: %v", b.Steps[plistStep].Env)
+	}
+	before := stepsBefore(b.Steps, plistStep)
+	signed := strings.Join(b.Steps[signStep].Args, " ")
+	for build, binary := range map[string]string{
+		"build-macos64":    "lc_adapter_macos_64_$TAG_NAME",
+		"build-macosarm64": "lc_adapter_macos_arm64_$TAG_NAME",
+	} {
+		if !before[build] {
+			t.Errorf("macos-infoplist does not wait for %s", build)
+		}
+		if !strings.Contains(args, binary) {
+			t.Errorf("macos-infoplist does not process %s", binary)
+		}
+		if !strings.Contains(signed, binary) {
+			t.Errorf("sign-binaries does not sign %s", binary)
+		}
+	}
+	if !stepsBefore(b.Steps, signStep)["macos-infoplist"] {
+		t.Error("sign-binaries does not wait for macos-infoplist")
+	}
+}
