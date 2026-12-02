@@ -11,6 +11,38 @@ import (
 	"github.com/refractionPOINT/go-uspclient/protocol"
 )
 
+func TestCloudConfig(t *testing.T) {
+	for _, c := range []struct {
+		cloud string
+		want  falcon.CloudType
+		ok    bool
+	}{
+		{"", falcon.CloudAutoDiscover, true},
+		{"autodiscover", falcon.CloudAutoDiscover, true},
+		{"us-1", falcon.CloudUs1, true},
+		{"us-2", falcon.CloudUs2, true},
+		{"us-3", falcon.CloudUs3, true},
+		{"eu-1", falcon.CloudEu1, true},
+		{"us-gov-1", falcon.CloudUsGov1, true},
+		{"US-GOV-2", falcon.CloudUsGov2, true},
+		{"us-9", 0, false},
+	} {
+		conf := FalconCloudConfig{ClientId: "id", ClientSecret: "secret", Cloud: c.cloud}
+		conf.ClientOptions.Identity.Oid = "00000000-0000-0000-0000-000000000000"
+		conf.ClientOptions.Identity.InstallationKey = "key"
+		conf.ClientOptions.Platform = "falconcloud"
+		conf.ClientOptions.SensorSeedKey = "seed"
+		err := conf.Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("cloud %q: Validate() = %v, want ok=%v", c.cloud, err, c.ok)
+			continue
+		}
+		if c.ok && falcon.Cloud(c.cloud) != c.want {
+			t.Errorf("cloud %q: got %v, want %v", c.cloud, falcon.Cloud(c.cloud), c.want)
+		}
+	}
+}
+
 func TestFailedShipStopsConsumingStream(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
