@@ -68,6 +68,9 @@ type mockV3 struct {
 	tokenRateLimited   int         // next N token requests answer 429
 	retryAfter         string      // Retry-After header value for 429s
 	failEventRequest   map[int]int // event request number (1-based) -> status
+	failFirstPageToken int         // status for the first request carrying a page_token
+	onPageFail         func()      // called when failFirstPageToken fires
+	failedAtQuery      int         // number of queries started when it fired
 	tokenGrantDisabled bool        // the app may not use client credentials
 	issueExpired       bool        // issued tokens are already expired
 
@@ -342,6 +345,16 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if st, ok := m.failEventRequest[n]; ok {
+		writeAPIError(w, st, "internal", "injected failure")
+		return
+	}
+	if m.failFirstPageToken != 0 && q.Has("page_token") {
+		st := m.failFirstPageToken
+		m.failFirstPageToken = 0
+		m.failedAtQuery = len(m.queryStarts)
+		if m.onPageFail != nil {
+			m.onPageFail()
+		}
 		writeAPIError(w, st, "internal", "injected failure")
 		return
 	}
@@ -756,7 +769,7 @@ func TestV3_CheckpointAdvancesWithFullPrecision(t *testing.T) {
 	h.waitQueries(2)
 	h.stop()
 	require.NotNil(t, h.a.v3state)
-	assert.Equal(t, map[string]time.Time{"C": h.at(2 * time.Hour)}, h.a.v3state.seen)
+	assert.Equal(t, map[string]time.Time{"id:C": h.at(2 * time.Hour)}, h.a.v3state.seen)
 	assertExactlyOnce(t, h.shippedIDs(), "A", "B", "C")
 	h.assertNoViolations()
 }
@@ -806,23 +819,33 @@ func TestV3_TiesAcrossPagesAllShipped(t *testing.T) {
 func TestV3_MidQueryFailureRestartsFromCheckpoint(t *testing.T) {
 	mock := newMockV3()
 	mock.maxPage = 2
-	// Request 1 is page 1 of the first query; request 2 (page 2) fails.
-	mock.failEventRequest[2] = http.StatusInternalServerError
+	// Page 2 of the query that returns the events fails. Page 1 (P1, P2) has
+	// been shipped by then: the adapter only asks for page 2 after shipping it.
+	mock.failFirstPageToken = http.StatusInternalServerError
+	var shippedAtFailure int
+	var sink *captureSink
+	mock.onPageFail = func() { shippedAtFailure = sink.count() }
 	h := startV3(t, mock, nil)
+	sink = h.sink
 
 	ids := []string{"P1", "P2", "P3", "P4", "P5"}
+	evs := []mockV3Event{}
 	for i, id := range ids {
 		ts := h.at(time.Hour + time.Duration(i)*time.Second)
-		mock.addEvents(v3Event(id, ts, ts))
+		evs = append(evs, v3Event(id, ts, ts))
 	}
+	mock.addEvents(evs...)
 	waitFor(t, func() bool { return h.sink.count() >= len(ids) }, 5*time.Second, "all events shipped")
 	h.waitQueries(2)
 	assertExactlyOnce(t, h.shippedIDs(), ids...)
 
 	mock.mu.Lock()
-	second := mock.queryStarts[1]
+	failedAt := mock.failedAtQuery
+	restart := mock.queryStarts[failedAt]
+	got := shippedAtFailure
 	mock.mu.Unlock()
-	assert.Equal(t, h.clock.Now().UTC().Format(time.RFC3339Nano), second.Get("start_time"),
+	assert.Equal(t, 2, got, "page 1 was shipped before page 2 failed")
+	assert.Equal(t, h.clock.Now().UTC().Format(time.RFC3339Nano), restart.Get("start_time"),
 		"after a failed page the query restarts from the unchanged checkpoint")
 
 	h.logs.mu.Lock()
@@ -830,6 +853,79 @@ func TestV3_MidQueryFailureRestartsFromCheckpoint(t *testing.T) {
 	h.logs.mu.Unlock()
 	assert.Contains(t, warnings, "500")
 	h.assertNoViolations()
+}
+
+func TestV3_EventsWithoutIDAreNotReshipped(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+
+	t1, t2 := h.at(time.Hour), h.at(time.Hour+time.Second)
+	noID := func(action string, ts time.Time) mockV3Event {
+		raw := fmt.Sprintf(`{"create_time":%q,"insert_time":%q,"category":"report","action":%q}`,
+			ts.UTC().Format(time.RFC3339Nano), ts.UTC().Format(time.RFC3339Nano), action)
+		return mockV3Event{id: action, insert: ts, raw: raw}
+	}
+	mock.addEvents(noID("report.view", t1), noID("report.export", t2))
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "events shipped")
+	// Both events stay inside the 1 minute lookback of the next queries.
+	h.waitQueries(4)
+	assert.Equal(t, 2, h.sink.count(), "id-less events must not be shipped again by overlapping queries")
+	h.assertNoViolations()
+}
+
+func TestV3_DedupeSetCapDuringLongQuery(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 2
+	h := startV3(t, mock, func(a *OnePasswordAdapter) {
+		a.v3.maxSeenIDs = 3
+		a.v3.lookback = 1500 * time.Millisecond
+	})
+
+	ids := []string{}
+	evs := []mockV3Event{}
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("L%02d", i)
+		ts := h.at(time.Hour + time.Duration(i)*time.Second)
+		ids = append(ids, id)
+		evs = append(evs, v3Event(id, ts, ts))
+	}
+	mock.addEvents(evs...)
+	waitFor(t, func() bool { return h.sink.count() >= len(ids) }, 5*time.Second, "all shipped")
+	h.waitQueries(3)
+	assertExactlyOnce(t, h.shippedIDs(), ids...)
+	h.stop()
+	// Only ids a later query can return (inside the lookback) are kept.
+	assert.Len(t, h.a.v3state.seen, 2)
+	h.assertNoViolations()
+}
+
+// TestHTTPClientStaysOnHTTP1 checks that the adapter's client talks HTTP/1.1
+// to a server that prefers HTTP/2, even after the default transport (whose
+// TLS config the client clones) has set up HTTP/2.
+func TestHTTPClientStaysOnHTTP1(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Initialise the default transport's HTTP/2 support. The request itself
+	// fails on the test certificate, which does not matter here.
+	if resp, err := http.DefaultClient.Get(srv.URL); err == nil {
+		resp.Body.Close()
+	}
+
+	c := newHTTPClient()
+	tr := c.Transport.(*http.Transport)
+	require.NotNil(t, tr.Proxy, "HTTPS_PROXY / NO_PROXY must be honoured")
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	resp, err := c.Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	assert.Equal(t, "HTTP/1.1", string(body))
+	assert.Equal(t, "HTTP/1.1", resp.Proto)
 }
 
 // --- auth -----------------------------------------------------------------------

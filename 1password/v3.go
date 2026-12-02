@@ -19,6 +19,8 @@ package usp_1password
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +42,11 @@ const (
 	v3UserAgent   = "LimaCharlie-USP-Adapter/1.0"
 	// maxErrorBodyLog bounds how much of an error body ends up in a log line.
 	maxErrorBodyLog = 512
+	// maxPageBody bounds a page of events (1000 events) and maxSmallBody a
+	// token response or an error body, so a misbehaving server or proxy
+	// cannot make the adapter buffer an unbounded body.
+	maxPageBody  = 64 << 20
+	maxSmallBody = 64 << 10
 )
 
 // V3URL maps each region key to its Events API v3 base URL.
@@ -196,7 +203,7 @@ func (p *v3Poller) pollOnce() bool {
 				continue
 			}
 			ev := utils.Dict(item)
-			id, _ := ev.GetString("id")
+			id := dedupeKey(ev, raw)
 			inserted := p.checkpoint
 			if s, ok := ev.GetString("insert_time"); ok {
 				if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
@@ -206,17 +213,13 @@ func (p *v3Poller) pollOnce() bool {
 					}
 				}
 			}
-			if id != "" {
-				if _, dup := p.seen[id]; dup {
-					continue
-				}
+			if _, dup := p.seen[id]; dup {
+				continue
 			}
 			if !p.ship(ev) {
 				return false
 			}
-			if id != "" {
-				p.seen[id] = inserted
-			}
+			p.seen[id] = inserted
 		}
 		if len(p.seen) > a.v3.maxSeenIDs {
 			// Very large query: keep memory bounded by forgetting ids far
@@ -244,6 +247,29 @@ func (p *v3Poller) pollOnce() bool {
 	p.checkpoint = latest
 	p.prune(p.checkpoint.Add(-a.v3.lookback))
 	return true
+}
+
+// dedupeKey is the event's id. Every v3 event carries one; should one come
+// without it, a hash of the raw event stands in so that it is not shipped
+// again by the overlapping queries.
+func dedupeKey(ev utils.Dict, raw []byte) string {
+	if id, ok := ev.GetString("id"); ok && id != "" {
+		return "id:" + id
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// readBody reads at most limit bytes of a response body.
+func readBody(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("response larger than %d bytes", limit)
+	}
+	return b, nil
 }
 
 // prune forgets ids inserted before the cutoff: no query can return them
@@ -314,7 +340,11 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 			}
 			return nil, false
 		}
-		body, readErr := io.ReadAll(resp.Body)
+		limit := int64(maxSmallBody)
+		if resp.StatusCode == http.StatusOK {
+			limit = maxPageBody
+		}
+		body, readErr := readBody(resp.Body, limit)
 		resp.Body.Close()
 
 		switch {
@@ -339,7 +369,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 			continue
 
 		case resp.StatusCode == http.StatusUnauthorized,
-			resp.StatusCode == http.StatusForbidden && len(strings.TrimSpace(string(body))) == 0:
+			resp.StatusCode == http.StatusForbidden && readErr == nil && len(strings.TrimSpace(string(body))) == 0:
 			// An expired or revoked token: get a new one and retry once.
 			p.dropToken()
 			if !renewed {
@@ -398,7 +428,7 @@ func (p *v3Poller) token() (string, bool) {
 			}
 			return "", false
 		}
-		body, readErr := io.ReadAll(resp.Body)
+		body, readErr := readBody(resp.Body, maxSmallBody)
 		resp.Body.Close()
 
 		switch resp.StatusCode {

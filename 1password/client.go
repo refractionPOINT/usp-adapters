@@ -3,6 +3,7 @@ package usp_1password
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -176,21 +177,33 @@ func NewOnePasswordpAdapter(ctx context.Context, conf OnePasswordConfig) (*OnePa
 	}
 	a.uspClient = uspClient
 
-	// Clone the default transport so HTTPS_PROXY / NO_PROXY are honoured
-	// (a bare http.Transport has no Proxy func and ignores them).
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	// Stay on HTTP/1.1 like the previous transport (a custom dialer used to
-	// disable HTTP/2).
-	tr.ForceAttemptHTTP2 = false
-	a.httpClient = &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: tr,
-	}
+	a.httpClient = newHTTPClient()
 
 	a.start()
 
 	return a, a.chStopped, nil
+}
+
+// newHTTPClient builds the HTTP client for both modes. It clones the default
+// transport so HTTPS_PROXY / NO_PROXY are honoured (a bare http.Transport has
+// no Proxy func), and stays on HTTP/1.1 like the previous transport.
+func newHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	// Turning ForceAttemptHTTP2 off is not enough: once the default transport
+	// has been used, its TLS config (copied by Clone) offers "h2" over ALPN,
+	// and a server that picks it breaks an HTTP/1.1-only connection. Drop the
+	// h2 upgrade and offer only http/1.1.
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: tr,
+	}
 }
 
 // newAdapter builds an adapter with its default timings. The caller wires the
