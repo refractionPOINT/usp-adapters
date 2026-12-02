@@ -38,6 +38,28 @@ symbols, because a Go stack already names its functions, files and lines.
 | 2 | No project was named, `gcloud` is not on the PATH, or a flag is wrong. |
 | 4 | `gcloud` has no usable credentials. Nothing is written. Run `gcloud auth login`. |
 
+## What a report looks like
+
+As the adapter sends it and the cloud logs it:
+
+```
+usp-adapter crash report
+version: v1.32.69
+revision: f66c27ea4fad086e785d7b0df8086d24d0fecda6
+runtime: go1.27.4 linux/amd64
+adapter: syslog
+started: 2026-12-02T19:26:46Z
+crashed: 2026-12-02T19:26:54Z
+
+panic: assignment to entry in nil map
+
+goroutine 6 [running]:
+...
+```
+
+The first line and the empty line that ends the header are how the tool
+tells the header from what the Go runtime printed.
+
 ## How crashes are grouped
 
 One bug is one **reason** in one **function of ours**:

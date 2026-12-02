@@ -79,7 +79,7 @@ main.main()
 // withHeader is a report as the adapter sends it.
 func withHeader(version string, adapterType string, output string) string {
 	return "usp-adapter crash report\nversion: " + version + "\nrevision: 0123abc\nruntime: go1.27.4 linux/amd64\nadapter: " +
-		adapterType + "\nstarted: 2026-12-01T10:00:00Z\n" + crashOutputMarker + output
+		adapterType + "\nstarted: 2026-12-01T10:00:00Z\ncrashed: 2026-12-01T10:05:00Z\n\n" + output
 }
 
 func parsed(report string) *Crash {
@@ -533,7 +533,7 @@ func TestHostileReportStaysData(t *testing.T) {
 		"runtime: go1.27.4 linux/amd64" + attack + "\n" +
 		"adapter: file" + attack + "\n" +
 		"started: 2026-12-01T10:00:00Z" + attack + "\n" +
-		crashOutputMarker +
+		"crashed: 2026-12-01T10:05:00Z" + attack + "\n\n" +
 		"panic: boom" + attack + "\n" +
 		"[signal SIGSEGV" + attack + "]\n\n" +
 		"goroutine 1 [running]:\n" +
@@ -553,7 +553,7 @@ func TestHostileReportStaysData(t *testing.T) {
 	md := out.String()
 
 	c := parsed(report)
-	if c.Version != "" || c.Revision != "" || c.Runtime != "" || c.AdapterType != "" || c.Started != "" {
+	if c.Version != "" || c.Revision != "" || c.Runtime != "" || c.AdapterType != "" || c.Started != "" || c.Crashed != "" {
 		t.Fatalf("a malformed header field was kept: %+v", c)
 	}
 	for _, want := range []string{"- Versions: unknown (1)", "- Runtime: unknown (1)", "- Adapter types: unknown (1)", "- Platforms: unknown (1)"} {
@@ -635,8 +635,13 @@ func TestInputDoesNotSaveState(t *testing.T) {
 // header key or the marker on one side only would silently lose the field.
 func TestHeaderStaysInStepWithTheAdapter(t *testing.T) {
 	src := readFile(t, filepath.Join("..", "..", "containers", "general", "crash_report.go"))
-	if !strings.Contains(src, fmt.Sprintf("crashOutputMarker = %q", crashOutputMarker)) {
-		t.Errorf("the adapter does not write the marker %q", crashOutputMarker)
+	if !strings.Contains(src, fmt.Sprintf("b.WriteString(%q)", reportTitle)) {
+		t.Errorf("the adapter does not start a report with %q", reportTitle)
+	}
+	// What ends the header in a report as sent: the adapter replaces the
+	// marker of its own file with the time of the crash and an empty line.
+	if !strings.Contains(src, `report := string(header) + crashed + "\n" + string(output)`) {
+		t.Error("the adapter no longer ends the header of a sent report with an empty line")
 	}
 	for key := range headerFields {
 		if !strings.Contains(src, `"`+key+`: %s`) {
@@ -645,7 +650,7 @@ func TestHeaderStaysInStepWithTheAdapter(t *testing.T) {
 	}
 	// And a header the adapter would write passes every check.
 	c := parsed(withHeader("v1.32.69", "falconcloud", nilDeref))
-	if c.Version == "" || c.Revision == "" || c.Runtime == "" || c.AdapterType == "" || c.Started == "" {
+	if c.Version == "" || c.Revision == "" || c.Runtime == "" || c.AdapterType == "" || c.Started == "" || c.Crashed == "" {
 		t.Fatalf("a well-formed header lost a field: %+v", c)
 	}
 	for _, v := range []string{"(devel)", "v1.32.69-0.20261202164603-633463019558", "1.32.69", "v1.32.69+dirty"} {
@@ -658,5 +663,48 @@ func TestHeaderStaysInStepWithTheAdapter(t *testing.T) {
 	}
 	if !headerFields["revision"].MatchString("0123abc+modified") {
 		t.Error("a modified revision is refused")
+	}
+}
+
+// realReport is the start of a report as a v1.32.69 adapter sent it and the
+// cloud logged it, after a SIGSEGV delivered from outside the process.
+const realReport = `usp-adapter crash report
+version: v1.32.69
+revision: f66c27ea4fad086e785d7b0df8086d24d0fecda6+modified
+runtime: go1.27.4 linux/amd64
+adapter: syslog
+started: 2026-12-02T19:26:46Z
+crashed: 2026-12-02T19:26:54Z
+
+SIGSEGV: segmentation violation
+PC=0x47f3c3 m=0 sigcode=0
+
+goroutine 0 gp=0x61e8f40 m=0 mp=0x61ea0a0 [idle]:
+runtime.futex(0x61ea1e0, 0x80, 0x0, 0x0, 0x0, 0x0)
+	runtime/sys_linux_amd64.s:557 +0x23 fp=0x7ffd1e4a3b50 sp=0x7ffd1e4a3b48 pc=0x47f3c3
+runtime.futexsleep(0x7ffd1e4a3bc8?, 0x40f3d0?, 0x1e4a3bf8?)
+	runtime/os_linux.go:75 +0x30 fp=0x7ffd1e4a3ba0 sp=0x7ffd1e4a3b50 pc=0x43a4f0
+
+goroutine 1 gp=0xc000002380 m=nil [select]:
+main.main()
+	github.com/refractionPOINT/usp-adapters/containers/general/tool.go:279 +0xc3b fp=0xc000a1ff50 sp=0xc000a11ef8 pc=0x3a0f25b
+`
+
+func TestParseARealReport(t *testing.T) {
+	c := parsed(realReport)
+	if c.Version != "v1.32.69" || c.Revision != "f66c27ea4fad086e785d7b0df8086d24d0fecda6+modified" || c.Runtime != "go1.27.4 linux/amd64" ||
+		c.AdapterType != "syslog" || c.Started != "2026-12-02T19:26:46Z" || c.Crashed != "2026-12-02T19:26:54Z" {
+		t.Fatalf("header: %+v", c)
+	}
+	if c.Reason != "SIGSEGV: segmentation violation" {
+		t.Fatalf("reason: %q", c.Reason)
+	}
+	if len(c.Stack) != 2 || c.Stack[0].Func != "runtime.futex" || c.Stack[0].File != "runtime/sys_linux_amd64.s" || c.Stack[0].Line != 557 {
+		t.Fatalf("stack: %+v", c.Stack)
+	}
+	// A report cut inside its header has a header and no output.
+	c = parsed(realReport[:strings.Index(realReport, "adapter: ")])
+	if c.Version != "v1.32.69" || c.Reason != "" || c.Stack != nil {
+		t.Fatalf("a report cut in its header: %+v", c)
 	}
 }

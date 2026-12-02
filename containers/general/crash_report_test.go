@@ -51,6 +51,10 @@ func runCrashHelper(t *testing.T, dir string) {
 // report undelivered. deliver connects again, this time accepted.
 func claimReport(t *testing.T, dir string) (text string, deliver func()) {
 	t.Helper()
+	// A test that claims twice must first let go of the file the previous
+	// claim pointed this process's crash output at: on Windows a file that
+	// is still open cannot be renamed.
+	debug.SetCrashOutput(nil, debug.CrashOptions{})
 	report, err := setupCrashReporting(dir, "helper", "header of the next run\n")
 	// setupCrashReporting pointed this process's own crash output at a file
 	// in the test's directory. Let go of it before the directory is removed.
