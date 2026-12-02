@@ -1,6 +1,7 @@
 package usp_1password
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/refractionPOINT/usp-adapters/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // These tests run the v3 mode against a mock of the 1Password Events API v3
@@ -73,6 +75,13 @@ type mockV3 struct {
 	failedAtQuery      int         // number of queries started when it fired
 	tokenGrantDisabled bool        // the app may not use client credentials
 	issueExpired       bool        // issued tokens are already expired
+	pageRateLimited    int         // next N page_token requests answer 429
+	echoAuth           bool        // events errors echo the Authorization header
+	redirect           bool        // events answer 302
+	cycle              bool        // continuation tokens loop A -> B -> A
+	elsewhereHits      int         // requests that followed a redirect
+	eventQueries       []string    // raw query of every events request
+	unauthorized       []int       // indexes in eventQueries that got a 401
 
 	// observations
 	tokenRequests int
@@ -159,6 +168,9 @@ func (m *mockV3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.serveToken(w, r)
 	case r.URL.Path == "/v3/accounts/"+m.account+"/audit-events":
 		m.serveEvents(w, r)
+	case r.URL.Path == "/elsewhere":
+		m.elsewhereHits++
+		w.WriteHeader(http.StatusOK)
 	default:
 		m.violate("unexpected path %s", r.URL.Path)
 		writeAPIError(w, http.StatusNotFound, "not_found", "no such path")
@@ -228,6 +240,7 @@ var allowedEventParams = map[string]bool{"start_time": true, "end_time": true, "
 func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	m.eventRequests++
 	n := m.eventRequests
+	m.eventQueries = append(m.eventQueries, r.URL.RawQuery)
 	if r.Method != http.MethodGet {
 		m.violate("events: method %s", r.Method)
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -243,6 +256,7 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimPrefix(auth, "Bearer ")
 	expired, known := m.tokens[tok]
 	if !strings.HasPrefix(auth, "Bearer ") || !known {
+		m.unauthorized = append(m.unauthorized, len(m.eventQueries)-1)
 		writeAPIError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid access token")
 		return
 	}
@@ -252,6 +266,15 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	if m.forbidScope {
 		writeAPIError(w, http.StatusForbidden, "permission_denied", "token lacks the audit-events.view scope")
+		return
+	}
+	if m.echoAuth {
+		// A misbehaving proxy that echoes request headers in its error.
+		writeAPIError(w, http.StatusBadGateway, "internal", "upstream failed for Authorization: "+auth)
+		return
+	}
+	if m.redirect {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
 		return
 	}
 
@@ -289,6 +312,22 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 	if q.Has("page_token") {
 		m.pageRequests = append(m.pageRequests, q)
 		pt := q.Get("page_token")
+		if m.pageRateLimited > 0 {
+			m.pageRateLimited--
+			w.Header().Set("Retry-After", m.retryAfter)
+			writeAPIError(w, http.StatusTooManyRequests, "resource_exhausted", "rate limit exceeded")
+			return
+		}
+		if m.cycle && strings.HasPrefix(pt, "cyc") {
+			// A broken server whose continuation tokens loop A -> B -> A.
+			next := "cycA"
+			if pt == "cycA" {
+				next = "cycB"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []json.RawMessage{}, "next_page_token": next})
+			return
+		}
 		if pt == "" {
 			m.violate("events: empty page_token")
 			writeAPIError(w, http.StatusBadRequest, "invalid_argument", "page_token must not be empty")
@@ -336,6 +375,11 @@ func (m *mockV3) serveEvents(w http.ResponseWriter, r *http.Request) {
 		m.nextQ++
 		qid = strconv.Itoa(m.nextQ)
 		m.queries[qid] = m.matching(start, end)
+		if m.cycle {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"results": []json.RawMessage{}, "next_page_token": "cycA"})
+			return
+		}
 	}
 
 	if m.eventsRateLimited > 0 {
@@ -414,12 +458,18 @@ type logRecorder struct {
 	t        *testing.T
 	errors   []string
 	warnings []string
+	debug    []string
 	waits    []time.Duration
 }
 
 func (l *logRecorder) options() uspclient.ClientOptions {
 	return uspclient.ClientOptions{
-		DebugLog: func(s string) { l.t.Logf("debug: %s", s) },
+		DebugLog: func(s string) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.t.Logf("debug: %s", s)
+			l.debug = append(l.debug, s)
+		},
 		OnError: func(e error) {
 			l.mu.Lock()
 			defer l.mu.Unlock()
@@ -438,7 +488,7 @@ func (l *logRecorder) options() uspclient.ClientOptions {
 func (l *logRecorder) all() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append(append([]string(nil), l.errors...), l.warnings...)
+	return append(append(append([]string(nil), l.errors...), l.warnings...), l.debug...)
 }
 
 func (l *logRecorder) errorCount() int {
@@ -513,11 +563,11 @@ func startV3(t *testing.T, mock *mockV3, tweak func(*OnePasswordAdapter)) *v3Har
 	a.pollInterval = 5 * time.Millisecond
 	a.v3.pageDelay = 0
 	a.v3.now = h.clock.Now
-	a.v3.wait = func(a *OnePasswordAdapter, d time.Duration) bool {
+	a.v3.wait = func(ctx context.Context, d time.Duration) bool {
 		h.logs.mu.Lock()
 		h.logs.waits = append(h.logs.waits, d)
 		h.logs.mu.Unlock()
-		return a.doStop.IsSet()
+		return ctx.Err() != nil
 	}
 	if tweak != nil {
 		tweak(a)
@@ -615,6 +665,11 @@ func TestV3Config_ValidationMatrix(t *testing.T) {
 		{"legacy missing endpoint", OnePasswordConfig{Token: "t"}, 0, "missing endpoint"},
 		{"v3 bad endpoint", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "http://api.1password.com"}, 0, "invalid endpoint"},
 		{"legacy bad endpoint", OnePasswordConfig{Token: "t", Endpoint: "mars"}, 0, "invalid endpoint"},
+		{"v3 endpoint without host", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "https://"}, 0, "invalid endpoint"},
+		{"v3 endpoint with query", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "https://op.example.test/?x=1"}, 0, "invalid endpoint"},
+		{"v3 endpoint with fragment", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "https://op.example.test/#x"}, 0, "invalid endpoint"},
+		{"v3 endpoint with userinfo", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "https://u:p@op.example.test"}, 0, "invalid endpoint"},
+		{"v3 endpoint with path", OnePasswordConfig{ClientID: "id", ClientSecret: "s", Endpoint: "https://op.example.test/prefix"}, modeV3, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -647,6 +702,13 @@ func TestV3Config_YAMLAndJSONKeys(t *testing.T) {
 	assert.Equal(t, "ABC", conf.Account)
 	assert.Equal(t, "ABC", conf.account())
 	assert.Equal(t, "-", (&OnePasswordConfig{}).account())
+
+	var fromYAML OnePasswordConfig
+	require.NoError(t, yaml.Unmarshal([]byte("client_id: id\nclient_secret: s\naccount: ABC\nendpoint: eu\n"), &fromYAML))
+	assert.Equal(t, conf.ClientID, fromYAML.ClientID)
+	assert.Equal(t, conf.ClientSecret, fromYAML.ClientSecret)
+	assert.Equal(t, conf.Account, fromYAML.Account)
+	assert.Equal(t, "eu", fromYAML.Endpoint)
 }
 
 func TestV3_ConstructorRejectsConflictingCredentials(t *testing.T) {
@@ -986,7 +1048,119 @@ func TestV3_401OnEventsRenewsTokenAndRetriesOnce(t *testing.T) {
 	mock.addEvents(v3Event("B", b, b))
 	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "B shipped")
 	assert.Zero(t, h.logs.errorCount())
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.Equal(t, 2, mock.tokenRequests, "exactly one new token after the 401")
+	// Exactly one 401, immediately followed by the same request.
+	require.Len(t, mock.unauthorized, 1)
+	i := mock.unauthorized[0]
+	require.Greater(t, len(mock.eventQueries), i+1)
+	assert.Equal(t, mock.eventQueries[i], mock.eventQueries[i+1], "the 401'd request is retried as is")
+	assert.Empty(t, mock.violations)
+}
+
+func TestV3_429OnContinuationRetriesSamePage(t *testing.T) {
+	mock := newMockV3()
+	mock.maxPage = 1
+	mock.retryAfter = "5"
+	mock.pageRateLimited = 1
+	h := startV3(t, mock, nil)
+
+	a1, a2 := h.at(time.Hour), h.at(time.Hour+time.Second)
+	mock.addEvents(v3Event("A1", a1, a1), v3Event("A2", a2, a2))
+	waitFor(t, func() bool { return h.sink.count() >= 2 }, 5*time.Second, "both shipped")
+	h.waitQueries(2)
+	assertExactlyOnce(t, h.shippedIDs(), "A1", "A2")
+
+	mock.mu.Lock()
+	pages := append([]url.Values(nil), mock.pageRequests...)
+	mock.mu.Unlock()
+	require.GreaterOrEqual(t, len(pages), 2)
+	assert.Equal(t, pages[0].Get("page_token"), pages[1].Get("page_token"), "the rate limited page is requested again")
+	assert.Contains(t, h.logs.recordedWaits(), 5*time.Second)
 	h.assertNoViolations()
+}
+
+func TestV3_CloseDuringRateLimitWaitIsPrompt(t *testing.T) {
+	mock := newMockV3()
+	mock.retryAfter = "3600"
+	mock.eventsRateLimited = 1000
+	h := startV3(t, mock, func(a *OnePasswordAdapter) { a.v3.wait = sleepCtx })
+	waitFor(t, func() bool { _, n, _, _ := mock.snapshot(); return n >= 1 }, 5*time.Second, "first request")
+
+	done := make(chan struct{})
+	go func() { h.stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not interrupt a one hour Retry-After wait")
+	}
+}
+
+func TestV3_UpstreamErrorEchoingCredentialsIsRedacted(t *testing.T) {
+	mock := newMockV3()
+	mock.echoAuth = true
+	h := startV3(t, mock, nil)
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return len(h.logs.warnings) >= 1
+	}, 5*time.Second, "warning")
+	h.stop() // asserts no secret or issued token in any log line
+	h.logs.mu.Lock()
+	defer h.logs.mu.Unlock()
+	assert.Contains(t, h.logs.warnings[0], "502")
+	assert.Contains(t, h.logs.warnings[0], "[REDACTED]")
+}
+
+func TestV3_RedirectsAreNotFollowed(t *testing.T) {
+	mock := newMockV3()
+	mock.redirect = true
+	h := startV3(t, mock, nil)
+	waitFor(t, func() bool {
+		h.logs.mu.Lock()
+		defer h.logs.mu.Unlock()
+		return len(h.logs.warnings) >= 1
+	}, 5*time.Second, "warning")
+	h.stop()
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.Zero(t, mock.elsewhereHits, "the bearer token must not follow a redirect")
+	assert.Contains(t, h.logs.warnings[0], "302")
+}
+
+func TestV3_PageTokenCycleEndsTheQuery(t *testing.T) {
+	mock := newMockV3()
+	mock.cycle = true
+	h := startV3(t, mock, nil)
+	// Each query: start -> cycA -> cycB -> cycA (cycle detected). Several
+	// queries starting proves the poller is not stuck inside one.
+	h.waitQueries(3)
+	h.logs.mu.Lock()
+	warnings := strings.Join(h.logs.warnings, "\n")
+	h.logs.mu.Unlock()
+	assert.Contains(t, warnings, "repeated within one query")
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	assert.LessOrEqual(t, len(mock.pageRequests), 2*len(mock.queryStarts))
+}
+
+func TestV3_NumbersTheExactDecoderRejectsStillShip(t *testing.T) {
+	mock := newMockV3()
+	h := startV3(t, mock, nil)
+	ts := h.at(time.Hour)
+	raw := fmt.Sprintf(`{"id":"N1","create_time":%q,"insert_time":%q,"category":"report","action":"report.view","context":{"location":{"latitude":1e-07,"longitude":-79.5}},"big":123456789012345678901234567890}`,
+		ts.UTC().Format(time.RFC3339Nano), ts.UTC().Format(time.RFC3339Nano))
+	mock.addEvents(mockV3Event{id: "N1", insert: ts, raw: raw})
+	waitFor(t, func() bool { return h.sink.count() >= 1 }, 5*time.Second, "N1 shipped")
+	h.waitQueries(2)
+	assertExactlyOnce(t, h.shippedIDs(), "N1")
+	m := h.sink.snapshot()[0]
+	assert.Equal(t, uint64(ts.UnixMilli()), m.TimestampMs)
+	lat := utils.Dict(m.JsonPayload).FindOpaque("context/location/latitude")
+	require.Len(t, lat, 1)
+	assert.InDelta(t, 1e-07, lat[0], 1e-12)
 }
 
 func TestV3_403WithBodyIsAClearError(t *testing.T) {

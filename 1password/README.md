@@ -69,22 +69,33 @@ Each element of `results` is shipped unmodified. The event time is
   a poll, so each query starts one minute before the checkpoint and skips
   events already shipped by `id`. If a query fails part way, the next poll
   restarts it from the checkpoint without shipping duplicates.
-- A 429 waits for `Retry-After`. Rate limits (600 requests per minute, 30,000
-  per hour) are shared by every integration on the 1Password account, so pages
-  are fetched at most four per second.
+- A 429 waits for `Retry-After` (at most one hour). Rate limits (600 requests
+  per minute, 30,000 per hour) are shared by every integration on the
+  1Password account, so pages are fetched at most four per second.
+- Redirects are not followed, so credentials and tokens only go to the
+  configured endpoint. Credentials and tokens are removed from any error text
+  before it is logged.
 - Honours `HTTPS_PROXY` / `NO_PROXY`.
+
+### Coverage limits
+
+- Like the legacy mode, each start of the adapter begins at "now": events
+  inserted while the adapter was not running are not collected.
+- An event that becomes searchable more than one minute after a later event
+  was already returned is not collected. 1Password does not document a
+  maximum delay; the one minute overlap covers ties at the checkpoint and
+  short indexing delays.
+- A single query returning more than 200,000 events keeps memory bounded by
+  forgetting older ids; if that query then fails part way, its retry can
+  ship some of those events a second time. Nothing is lost.
 
 ## Running
 
+Prefer a YAML config file: values passed on the command line are visible in
+the process list.
+
 ```
-./lc_adapter 1password \
-  client_options.identity.oid=$OID \
-  client_options.identity.installation_key=$INSTALLATION_KEY \
-  client_options.platform=1password \
-  client_options.sensor_seed_key=1password \
-  endpoint=business \
-  client_id=$OP_CLIENT_ID \
-  client_secret=$OP_CLIENT_SECRET
+./lc_adapter 1password 1password.yaml
 ```
 
 ```yaml

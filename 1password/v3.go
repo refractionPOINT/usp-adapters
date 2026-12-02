@@ -20,6 +20,7 @@ package usp_1password
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -77,9 +78,9 @@ type v3Timings struct {
 	// maxSeenIDs bounds the dedupe set while one query is being drained.
 	maxSeenIDs int
 	// now and wait are the clock and the interruptible sleep (returns true
-	// when the adapter is stopping).
+	// when ctx is done, i.e. the adapter is stopping).
 	now  func() time.Time
-	wait func(a *OnePasswordAdapter, d time.Duration) bool
+	wait func(ctx context.Context, d time.Duration) bool
 }
 
 func defaultV3Timings() v3Timings {
@@ -91,21 +92,35 @@ func defaultV3Timings() v3Timings {
 		maxRetryAfter:      time.Hour,
 		maxSeenIDs:         200000,
 		now:                time.Now,
-		wait: func(a *OnePasswordAdapter, d time.Duration) bool {
-			return a.doStop.WaitFor(d)
-		},
+		wait:               sleepCtx,
+	}
+}
+
+// sleepCtx sleeps for d, returning true early when ctx is done.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return true
+	case <-t.C:
+		return ctx.Err() != nil
 	}
 }
 
 // v3BaseURL resolves the configured endpoint into a v3 base URL. Region keys
 // and the legacy events.* hosts map to their api.* host; any other https://
-// URL is used as is.
+// URL with a host and no credentials, query or fragment is used as is.
 func v3BaseURL(endpoint string) (string, error) {
 	if v, ok := V3URL[endpoint]; ok {
 		return v, nil
 	}
 	if !strings.HasPrefix(endpoint, "https://") {
 		return "", fmt.Errorf("not a valid api endpoint: %s", endpoint)
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Contains(endpoint, "#") || strings.Contains(endpoint, "?") {
+		return "", errors.New("invalid endpoint: an https:// base URL needs a host and no credentials, query or fragment")
 	}
 	trimmed := strings.TrimRight(endpoint, "/")
 	for key, legacy := range URL {
@@ -123,6 +138,9 @@ type v3Poller struct {
 
 	accessToken string
 	tokenExpiry time.Time
+	// issued keeps the last few access tokens so they are redacted from
+	// error text even after being dropped.
+	issued []string
 
 	// floor is when the adapter started: nothing older is ever requested,
 	// like the legacy mode which starts at "now".
@@ -189,7 +207,7 @@ func (p *v3Poller) pollOnce() bool {
 	}
 
 	latest := p.checkpoint
-	prevToken := ""
+	pageTokens := map[string]struct{}{}
 	for {
 		page, ok := p.fetchPage(params)
 		if !ok {
@@ -197,12 +215,11 @@ func (p *v3Poller) pollOnce() bool {
 		}
 
 		for _, raw := range page.Results {
-			item, err := utils.UnmarshalCleanJSON(string(raw))
+			ev, err := decodeEvent(raw)
 			if err != nil {
-				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3: skipping undecodable event: %v", err))
+				p.warn(fmt.Sprintf("1password v3: skipping undecodable event: %v", err))
 				continue
 			}
-			ev := utils.Dict(item)
 			id := dedupeKey(ev, raw)
 			inserted := p.checkpoint
 			if s, ok := ev.GetString("insert_time"); ok {
@@ -231,15 +248,15 @@ func (p *v3Poller) pollOnce() bool {
 		if page.NextPageToken == "" {
 			break
 		}
-		if page.NextPageToken == prevToken {
-			a.conf.ClientOptions.OnWarning("1password v3: next_page_token did not advance, retrying the query next tick")
+		if _, cycle := pageTokens[page.NextPageToken]; cycle {
+			p.warn("1password v3: next_page_token repeated within one query, retrying the query next tick")
 			return true
 		}
-		prevToken = page.NextPageToken
+		pageTokens[page.NextPageToken] = struct{}{}
 		// The page token carries the original query settings; time bounds
 		// must not be sent with it.
 		params = url.Values{"page_token": {page.NextPageToken}}
-		if a.v3.wait(a, a.v3.pageDelay) {
+		if a.v3.wait(p.ctx, a.v3.pageDelay) {
 			return false
 		}
 	}
@@ -247,6 +264,20 @@ func (p *v3Poller) pollOnce() bool {
 	p.checkpoint = latest
 	p.prune(p.checkpoint.Add(-a.v3.lookback))
 	return true
+}
+
+// decodeEvent decodes one event, keeping integers exact. Numbers that the
+// exact decoder rejects (exponent notation such as 1e-07, integers beyond 64
+// bits) fall back to float64 rather than dropping the event.
+func decodeEvent(raw []byte) (utils.Dict, error) {
+	if item, err := utils.UnmarshalCleanJSON(string(raw)); err == nil {
+		return utils.Dict(item), nil
+	}
+	item := map[string]interface{}{}
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, err
+	}
+	return utils.Dict(item), nil
 }
 
 // dedupeKey is the event's id. Every v3 event carries one; should one come
@@ -298,14 +329,14 @@ func (p *v3Poller) ship(ev utils.Dict) bool {
 	}
 	err := a.uspClient.Ship(msg, 10*time.Second)
 	if err == uspclient.ErrorBufferFull {
-		a.conf.ClientOptions.OnWarning("stream falling behind")
+		p.warn("stream falling behind")
 		err = a.uspClient.Ship(msg, 1*time.Hour)
 	}
 	if err == nil {
 		return true
 	}
 	if err != uspclient.ErrorClosed {
-		a.conf.ClientOptions.OnError(fmt.Errorf("Ship(): %v", err))
+		p.fail(fmt.Errorf("Ship(): %v", err))
 	}
 	a.doStop.Set()
 	return false
@@ -326,7 +357,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		}
 		req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, eventsURL, nil)
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3: building request: %v", err))
+			p.fail(fmt.Errorf("1password v3: building request: %v", err))
 			return nil, false
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -336,7 +367,7 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events request failed: %v", err))
+				p.warn(fmt.Sprintf("1password v3 audit events request failed: %v", err))
 			}
 			return nil, false
 		}
@@ -350,20 +381,20 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 		switch {
 		case resp.StatusCode == http.StatusOK:
 			if readErr != nil {
-				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events: reading response: %v", readErr))
+				p.warn(fmt.Sprintf("1password v3 audit events: reading response: %v", readErr))
 				return nil, false
 			}
 			page := &v3Page{}
 			if err := json.Unmarshal(body, page); err != nil {
-				a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: invalid json: %v", err))
+				p.fail(fmt.Errorf("1password v3 audit events: invalid json: %v", err))
 				return nil, false
 			}
 			return page, true
 
 		case resp.StatusCode == http.StatusTooManyRequests:
 			d := p.retryAfter(resp)
-			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events rate limited (429), waiting %s", d))
-			if a.v3.wait(a, d) {
+			p.warn(fmt.Sprintf("1password v3 audit events rate limited (429), waiting %s", d))
+			if a.v3.wait(p.ctx, d) {
 				return nil, false
 			}
 			continue
@@ -377,18 +408,18 @@ func (p *v3Poller) fetchPage(params url.Values) (*v3Page, bool) {
 				continue
 			}
 			if resp.StatusCode == http.StatusUnauthorized {
-				a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", describeAPIError(body)))
+				p.fail(fmt.Errorf("1password v3 audit events: access token rejected (401 %s); check that endpoint matches the 1Password account's region", describeAPIError(body)))
 			} else {
-				a.conf.ClientOptions.OnError(errors.New("1password v3 audit events: access denied (403) even with a new access token; check that the OAuth application has the \"View audit events\" (audit-events.view) scope and that account is \"-\" or the ID of the account that owns the application"))
+				p.fail(errors.New("1password v3 audit events: access denied (403) even with a new access token; check that the OAuth application has the \"View audit events\" (audit-events.view) scope and that account is \"-\" or the ID of the account that owns the application"))
 			}
 			return nil, false
 
 		case resp.StatusCode == http.StatusForbidden:
-			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", describeAPIError(body), a.conf.account()))
+			p.fail(fmt.Errorf("1password v3 audit events: permission denied (403 %s); the OAuth application needs the \"View audit events\" (audit-events.view) scope, and account (%q) must be \"-\" or the ID of the account that owns the application", describeAPIError(body), a.conf.account()))
 			return nil, false
 
 		default:
-			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, describeAPIError(body)))
+			p.warn(fmt.Sprintf("1password v3 audit events non-200: %s %s", resp.Status, describeAPIError(body)))
 			return nil, false
 		}
 	}
@@ -412,7 +443,7 @@ func (p *v3Poller) token() (string, bool) {
 	for {
 		req, err := http.NewRequestWithContext(p.ctx, http.MethodPost, a.endpoint+v3TokenPath, strings.NewReader(form))
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3: building token request: %v", err))
+			p.fail(fmt.Errorf("1password v3: building token request: %v", err))
 			return "", false
 		}
 		req.SetBasicAuth(a.conf.ClientID, a.conf.ClientSecret)
@@ -424,7 +455,7 @@ func (p *v3Poller) token() (string, bool) {
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			if p.ctx.Err() == nil {
-				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request failed: %v", err))
+				p.warn(fmt.Sprintf("1password v3 token request failed: %v", err))
 			}
 			return "", false
 		}
@@ -434,7 +465,7 @@ func (p *v3Poller) token() (string, bool) {
 		switch resp.StatusCode {
 		case http.StatusOK:
 			if readErr != nil {
-				a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token response: %v", readErr))
+				p.warn(fmt.Sprintf("1password v3 token response: %v", readErr))
 				return "", false
 			}
 			var tr struct {
@@ -442,7 +473,7 @@ func (p *v3Poller) token() (string, bool) {
 				ExpiresIn   int64  `json:"expires_in"`
 			}
 			if err := json.Unmarshal(body, &tr); err != nil || tr.AccessToken == "" {
-				a.conf.ClientOptions.OnError(errors.New("1password v3 token response has no access_token"))
+				p.fail(errors.New("1password v3 token response has no access_token"))
 				return "", false
 			}
 			lifetime := time.Duration(tr.ExpiresIn) * time.Second
@@ -451,26 +482,30 @@ func (p *v3Poller) token() (string, bool) {
 			}
 			p.accessToken = tr.AccessToken
 			p.tokenExpiry = requestedAt.Add(lifetime)
+			p.issued = append(p.issued, tr.AccessToken)
+			if len(p.issued) > 4 {
+				p.issued = p.issued[len(p.issued)-4:]
+			}
 			return p.accessToken, true
 
 		case http.StatusTooManyRequests:
 			d := p.retryAfter(resp)
-			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request rate limited (429), waiting %s", d))
-			if a.v3.wait(a, d) {
+			p.warn(fmt.Sprintf("1password v3 token request rate limited (429), waiting %s", d))
+			if a.v3.wait(p.ctx, d) {
 				return "", false
 			}
 			continue
 
 		case http.StatusUnauthorized:
-			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request rejected (401 %s); check client_id and client_secret, and that endpoint matches the 1Password account's region", describeOAuthError(body)))
 			return "", false
 
 		case http.StatusBadRequest:
-			a.conf.ClientOptions.OnError(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", describeOAuthError(body)))
+			p.fail(fmt.Errorf("1password v3 token request failed (400 %s); the OAuth application must use the Client credentials grant type", describeOAuthError(body)))
 			return "", false
 
 		default:
-			a.conf.ClientOptions.OnWarning(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, describeOAuthError(body)))
+			p.warn(fmt.Sprintf("1password v3 token request non-200: %s %s", resp.Status, describeOAuthError(body)))
 			return "", false
 		}
 	}
@@ -481,8 +516,13 @@ func (p *v3Poller) retryAfter(resp *http.Response) time.Duration {
 	t := p.a.v3
 	d := t.defaultRetryAfter
 	if v := strings.TrimSpace(resp.Header.Get("Retry-After")); v != "" {
-		if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
-			d = time.Duration(secs) * time.Second
+		if secs, err := strconv.ParseInt(v, 10, 64); err == nil && secs >= 0 {
+			// Compare in seconds first so a huge value cannot overflow.
+			if secs > int64(t.maxRetryAfter/time.Second) {
+				d = t.maxRetryAfter
+			} else {
+				d = time.Duration(secs) * time.Second
+			}
 		} else if at, err := http.ParseTime(v); err == nil {
 			d = at.Sub(t.now())
 		}
@@ -494,6 +534,34 @@ func (p *v3Poller) retryAfter(resp *http.Response) time.Duration {
 		d = t.maxRetryAfter
 	}
 	return d
+}
+
+// warn and fail report through the client options with any credential or
+// access token removed, since upstream error text (from a custom endpoint or a
+// proxy) could echo request headers back.
+func (p *v3Poller) warn(msg string) {
+	p.a.conf.ClientOptions.OnWarning(p.redact(msg))
+}
+
+func (p *v3Poller) fail(err error) {
+	p.a.conf.ClientOptions.OnError(errors.New(p.redact(err.Error())))
+}
+
+func (p *v3Poller) redact(s string) string {
+	conf := p.a.conf
+	secrets := []string{p.accessToken, conf.ClientSecret}
+	if conf.ClientID != "" || conf.ClientSecret != "" {
+		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(conf.ClientID+":"+conf.ClientSecret)))
+	}
+	for _, sec := range p.issued {
+		secrets = append(secrets, sec)
+	}
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[REDACTED]")
+		}
+	}
+	return s
 }
 
 // describeAPIError renders an Events API error body ({code, message}) for a

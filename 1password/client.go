@@ -111,7 +111,8 @@ func (c *OnePasswordConfig) Validate() error {
 	if err := c.ClientOptions.Validate(); err != nil {
 		return fmt.Errorf("client_options: %v", err)
 	}
-	if _, err := c.mode(); err != nil {
+	mode, err := c.mode()
+	if err != nil {
 		return err
 	}
 	if c.Endpoint == "" {
@@ -120,6 +121,11 @@ func (c *OnePasswordConfig) Validate() error {
 	_, ok := URL[c.Endpoint]
 	if !strings.HasPrefix(c.Endpoint, "https://") && !ok {
 		return fmt.Errorf("invalid endpoint, not https or in %v", URL)
+	}
+	if mode == modeV3 {
+		if _, err := v3BaseURL(c.Endpoint); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -245,6 +251,11 @@ func (a *OnePasswordAdapter) start() {
 	a.chStopped = make(chan struct{})
 
 	if a.mode == modeV3 {
+		// Never follow redirects with the client credentials or the bearer
+		// token: a 3xx is reported like any other non-200.
+		a.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 		a.wgSenders.Add(1)
 		go a.pollV3()
 	} else {
