@@ -10,10 +10,11 @@ import (
 	"unicode/utf8"
 )
 
-// crashOutputMarker separates the header the adapter writes when it starts
-// from what the Go runtime printed while dying. It must stay in step with
-// containers/general/crash_report.go.
-const crashOutputMarker = "--- crash output ---\n"
+// reportTitle is the first line of a report. The header follows it, one
+// "key: value" per line, and an empty line ends it: what comes after is what
+// the Go runtime printed while dying. It must stay in step with
+// crashReportHeader and readCrashReport in containers/general/crash_report.go.
+const reportTitle = "usp-adapter crash report\n"
 
 // ownModule is the import path prefix of this repository's code. A release
 // is built with -trimpath, so it is also the prefix of its file paths.
@@ -67,6 +68,7 @@ type Crash struct {
 	Runtime     string // "go1.27.4 linux/amd64"
 	AdapterType string
 	Started     string
+	Crashed     string // when the runtime last wrote to the crash file
 
 	// From what the Go runtime printed.
 	Reason string  // "panic: ..." or "fatal error: ...", first line only
@@ -78,7 +80,9 @@ type Crash struct {
 
 var (
 	reGoroutine = regexp.MustCompile(`^goroutine \d+ .*\[.*\]:$`)
-	reFileLine  = regexp.MustCompile(`^\t(.+):(\d+)(?: \+0x[0-9a-f]+)?$`)
+	// "\tfile.go:12 +0x1f", and after a fatal signal also
+	// " fp=0x... sp=0x... pc=0x...".
+	reFileLine  = regexp.MustCompile(`^\t(.+?):(\d+)(?: .*)?$`)
 	reCreatedBy = regexp.MustCompile(`^created by (.+?)(?: in goroutine \d+)?$`)
 	reHex       = regexp.MustCompile(`0x[0-9a-fA-F]+`)
 	reNumber    = regexp.MustCompile(`\d+`)
@@ -95,6 +99,7 @@ var headerFields = map[string]*regexp.Regexp{
 	"runtime": regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40}( X:[0-9A-Za-z,_]{1,80})? [a-z0-9]{1,20}/[a-z0-9]{1,20}$`),
 	"adapter": regexp.MustCompile(`^[a-z0-9_]{1,64}$`),
 	"started": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`),
+	"crashed": regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`),
 }
 
 // rePlatform is what a platform name looks like. The platform comes from the
@@ -122,9 +127,14 @@ func oneLine(s string, max int) string {
 
 // parseReport fills the fields of c that come from the report text.
 func parseReport(c *Crash, report string) {
-	header, output, hasMarker := strings.Cut(report, crashOutputMarker)
-	if !hasMarker {
-		header, output = "", report
+	report = strings.ReplaceAll(report, "\r\n", "\n")
+	header, output := "", report
+	if rest, isOurs := strings.CutPrefix(report, reportTitle); isOurs {
+		var hasEnd bool
+		if header, output, hasEnd = strings.Cut(rest, "\n\n"); !hasEnd {
+			// Cut inside the header: there is no output.
+			header, output = rest, ""
+		}
 	}
 	for _, line := range strings.Split(header, "\n") {
 		key, value, ok := strings.Cut(line, ": ")
@@ -148,11 +158,13 @@ func parseReport(c *Crash, report string) {
 			c.AdapterType = value
 		case "started":
 			c.Started = value
+		case "crashed":
+			c.Crashed = value
 		}
 	}
 	c.Output = output
 
-	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	lines := strings.Split(output, "\n")
 	firstText := ""
 	for _, line := range lines {
 		switch {

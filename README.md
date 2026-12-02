@@ -104,6 +104,11 @@ LimaCharlie when it connects, so that crashes can be found and fixed.
   restart (a Deployment, unlike a StatefulSet) will not find its previous
   report.
 
+A death the Go runtime does not get to print leaves no report: `SIGKILL`,
+the out-of-memory killer, power loss. On Windows that also covers a fault
+raised outside Go code, in a system or third-party DLL: the runtime prints it
+to stderr but does not copy it to the crash file.
+
 Set the environment variable `USP_NO_CRASH_REPORT=1` to turn this off: nothing
 is written and nothing is sent.
 
