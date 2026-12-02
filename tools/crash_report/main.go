@@ -153,7 +153,9 @@ func mainWith(args []string, stdout io.Writer, stderr io.Writer, run runner, now
 		}
 		// A run that missed a project saves no state: the next one reads the
 		// same window again instead of calling the missing crashes new later.
-		if len(r.Failed) == 0 {
+		// Nor does a run that read a file: what the file holds is not what
+		// the cloud logged in this window.
+		if len(r.Failed) == 0 && o.input == "" {
 			if err := saveState(o.state, r.Groups, now, r.windowHours()); err != nil {
 				fmt.Fprintln(stderr, "crash_report: cannot save the state:", err)
 				return exitPartial

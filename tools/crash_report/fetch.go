@@ -101,7 +101,7 @@ func toCrashes(project string, entries []logEntry, seen map[[32]byte]bool) []*Cr
 			Project:    project,
 			Oid:        str(data["oid"]),
 			Hostname:   str(data["hostname"]),
-			Platform:   str(data["platform"]),
+			Platform:   rePlatform.FindString(str(data["platform"])),
 			SeedKey:    str(data["seed_key"]),
 			InstanceID: str(data["instance_id"]),
 		}

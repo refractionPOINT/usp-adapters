@@ -29,18 +29,13 @@ func (g *Group) latest() *Crash { return g.Crashes[0] }
 // Title names the bug on one line.
 func (g *Group) Title() string {
 	c := g.latest()
-	title := c.Reason
-	if len(title) > 120 {
-		title = title[:120] + "…"
-	}
-	// The reason is the crashed program's text: it must not be able to
-	// open a code span in ours.
-	title = strings.ReplaceAll(title, "`", "'")
+	// The reason is the crashed program's text.
+	title := oneLine(c.Reason, 120)
 	if title == "" {
 		title = "(no reason in the report)"
 	}
 	if fn := c.groupFunc(); fn != "" {
-		title += " in `" + Frame{Func: fn}.ShortFunc() + "`"
+		title += " in `" + oneLine(Frame{Func: fn}.ShortFunc(), 200) + "`"
 	}
 	return title
 }

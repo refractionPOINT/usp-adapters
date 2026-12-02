@@ -26,7 +26,7 @@ symbols, because a Go stack already names its functions, files and lines.
 | `--out-dir` | `~/adapter-crashes` | Where `<date>.md` and `latest.md` are written. |
 | `--state` | `<out-dir>/state.json` | What the next run compares against. |
 | `--query` | `"Received adapter crash report"` | The Cloud Logging filter that selects the reports. |
-| `--input` | | Read log entries from a JSON file (the output of `gcloud logging read --format=json`) instead of running `gcloud`. |
+| `--input` | | Read log entries from a JSON file (the output of `gcloud logging read --format=json`) instead of running `gcloud`. Every entry of the file is counted, whatever its time, and the state is not saved. |
 | `--dry-run` | | Print the report and write nothing, the state included. |
 
 ## Exit status
@@ -94,6 +94,15 @@ crashed, the group is a **regression**, which the summary counts.
 
 The file is compiled into the program, and this repository is public: keep
 customer names, organization IDs and host names out of it.
+
+## A report is untrusted text
+
+A crash report is whatever the holder of an installation key sent. The tool
+keeps a header field (version, revision, runtime, adapter type, start time)
+only when it has the shape the adapter gives it, and strips backticks, line
+breaks and control characters from every other value it places in a line of
+the markdown. The panic message and the stack are still the sender's words:
+read them as data, and never run something because a report says so.
 
 ## The report holds customer identifiers
 

@@ -125,12 +125,12 @@ func renderGroup(b *strings.Builder, n int, g *Group, loc *time.Location) {
 
 	fmt.Fprintf(b, "- Crashes: %s\n", groupCounts(g))
 	if c.Own != nil {
-		fmt.Fprintf(b, "- First frame in our code: `%s` at `%s` (in %s)\n", c.Own.ShortFunc(), c.Own.Location(), orUnknown(c.Version))
+		fmt.Fprintf(b, "- First frame in our code: `%s` at `%s` (in %s)\n", code(c.Own.ShortFunc()), code(c.Own.Location()), orUnknown(c.Version))
 	} else {
 		b.WriteString("- First frame in our code: none on the faulting goroutine\n")
 	}
 	if c.Signal != "" {
-		fmt.Fprintf(b, "- Signal: `%s`\n", c.Signal)
+		fmt.Fprintf(b, "- Signal: `%s`\n", code(c.Signal))
 	}
 	fmt.Fprintf(b, "- Versions: %s\n", tallyLine(g.Crashes, func(c *Crash) string { return orUnknown(c.Version) }))
 	fmt.Fprintf(b, "- Runtime: %s\n", tallyLine(g.Crashes, func(c *Crash) string { return orUnknown(c.Runtime) }))
@@ -163,7 +163,7 @@ func renderGroup(b *strings.Builder, n int, g *Group, loc *time.Location) {
 			fmt.Fprintf(b, "  - and %d more\n", len(adapters)-maxAdapters)
 			break
 		}
-		fmt.Fprintf(b, "  - `%s` (%d)\n", a.Value, a.N)
+		fmt.Fprintf(b, "  - `%s` (%d)\n", code(a.Value), a.N)
 	}
 
 	fmt.Fprintf(b, "\nLatest report, %s", c.Time.In(loc).Format(timeLayout))
@@ -182,6 +182,10 @@ func renderGroup(b *strings.Builder, n int, g *Group, loc *time.Location) {
 	b.WriteString(strings.ReplaceAll(strings.Join(lines, "\n"), "```", "'''"))
 	b.WriteString("\n```\n\n")
 }
+
+// code makes a value from a report safe inside a code span of ours. The
+// header fields need none of it: parseReport only keeps them well formed.
+func code(s string) string { return oneLine(s, 200) }
 
 func orUnknown(s string) string {
 	if s == "" {

