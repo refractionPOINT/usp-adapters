@@ -107,6 +107,9 @@ LimaCharlie when it connects, so that crashes can be found and fixed.
 Set the environment variable `USP_NO_CRASH_REPORT=1` to turn this off: nothing
 is written and nothing is sent.
 
+Maintainers: [tools/crash_report](tools/crash_report/README.md) turns the
+reports the cloud received into a daily summary of which crashes are new.
+
 ### Multi-Adapter
 If running using a configuration file, it is possible to run multiple instances of the same adapter type within a single instance of the adapter
 process. To do this, simply make the config file multiple "documents" (in JSON or YAML format) within the same file, like:
