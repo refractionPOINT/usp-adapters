@@ -211,6 +211,11 @@ Pipe the syslog from a Debian box to the container.
 journalctl -f -q | netcat 127.0.0.1 4444
 ```
 
+To drop data before it is sent (and ingested), filter by sender or by line. `allowed_sources` and `denied_sources` take IPs or CIDR ranges (deny wins); `drop_patterns` are RE2 regexes matched against each raw line. The sender is the immediate peer: behind a relay, match the host name in the line with `drop_patterns` instead.
+```
+... syslog port=4444 "allowed_sources[0]=10.10.0.0/24" "denied_sources[0]=10.10.0.99" "drop_patterns[0]=\bCRON\[\d+\]:" ...
+```
+
 ### S3
 
 ```

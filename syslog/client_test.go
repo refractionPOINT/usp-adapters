@@ -573,38 +573,35 @@ func TestTCPCloseWhileClientConnected(t *testing.T) {
 	}
 }
 
-// TestStreamTokenizerSingleCharLineQuirk pins a known quirk of the tokenizer
-// the TCP path feeds every read into (utils/stream_tokenizer.go): the
-// `i-1 > dataStart` guard in Add skips segments of exactly one byte, so a
-// one-character line whose byte and newline arrive in the SAME Add call comes
-// back as an empty chunk -- handleLine then drops it, so the line never ships.
-// The same line split across two Adds (byte in one read, newline in the next)
-// survives via the end-of-buffer branch. The tokenizer here is configured
-// exactly as handleConnection configures it (Token 0x0a).
-func TestStreamTokenizerSingleCharLineQuirk(t *testing.T) {
+// TestTCPShortRecordsAndSplitLastByte covers records whose last segment
+// before the newline is one byte: a one-character line, and a line whose
+// final byte arrives in the same read as its newline. Both used to lose that
+// byte (the 1-character line shipped nothing, "404" shipped as "40").
+func TestTCPShortRecordsAndSplitLastByte(t *testing.T) {
 	t.Parallel()
+	sink := &captureSink{}
+	_, _, addr := startSyslogAdapter(t, sink, nil)
 
-	// Byte and newline in one Add: the 1-byte line is lost (empty chunk),
-	// surrounding lines are unaffected.
-	st := utils.StreamTokenizer{ExpectedSize: 1024 * 32, Token: 0x0a}
-	chunks, err := st.Add([]byte("<13>first line\nX\n<13>second line\n"))
+	conn, err := net.Dial("tcp", addr)
 	require.NoError(t, err)
-	got := make([]string, 0, len(chunks))
-	for _, c := range chunks {
-		got = append(got, string(c))
-	}
-	require.Equal(t, []string{"<13>first line", "", "<13>second line"}, got,
-		"a 1-character line in a single read degrades to an empty chunk (dropped by handleLine)")
+	defer conn.Close()
+	tcp := conn.(*net.TCPConn)
+	require.NoError(t, tcp.SetNoDelay(true))
 
-	// The same 1-byte line split across two Adds is preserved.
-	st = utils.StreamTokenizer{ExpectedSize: 1024 * 32, Token: 0x0a}
-	chunks, err = st.Add([]byte("X"))
+	_, err = conn.Write([]byte("<13>first line\nX\n"))
 	require.NoError(t, err)
-	require.Empty(t, chunks)
-	chunks, err = st.Add([]byte("\n"))
+	require.Eventually(t, func() bool { return sink.count() == 2 }, eventuallyTimeout, eventuallyTick)
+
+	_, err = conn.Write([]byte("<13>code 40"))
 	require.NoError(t, err)
-	require.Len(t, chunks, 1)
-	require.Equal(t, "X", string(chunks[0]))
+	// Best effort to make the adapter read the first part on its own; the
+	// split itself is covered deterministically by the tokenizer's
+	// TestStreamTokenizerEverySplit.
+	time.Sleep(50 * time.Millisecond)
+	_, err = conn.Write([]byte("4\n"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sink.count() == 3 }, eventuallyTimeout, eventuallyTick)
+	require.Equal(t, []string{"<13>first line", "X", "<13>code 404"}, sink.textPayloads())
 }
 
 // TestUDPCloseStopsShipping covers UDP shutdown: Close() closes the socket, so
