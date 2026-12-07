@@ -235,7 +235,8 @@ type dropStats struct {
 	datagrams   uint64 // UDP datagrams discarded by sender
 	lines       uint64 // lines matching a drop pattern
 	bySender    map[netip.Addr]uint64
-	otherSender uint64 // drops from senders beyond maxTrackedSenders
+	otherSender uint64    // drops from senders beyond maxTrackedSenders
+	since       time.Time // start of the current reporting window
 }
 
 type dropKind int
@@ -268,13 +269,17 @@ func (s *dropStats) add(kind dropKind, sender netip.Addr) {
 }
 
 // takeReport returns a summary of the drops since the last call and resets
-// the counters. It returns "" when nothing was dropped.
-func (s *dropStats) takeReport(period time.Duration) string {
+// the counters. The window and the counts are taken together, so concurrent
+// callers (the periodic reporter and Close) each report a consistent window.
+// It returns "" when nothing was dropped.
+func (s *dropStats) takeReport(now time.Time) string {
 	s.mu.Lock()
 	connections, datagrams, lines := s.connections, s.datagrams, s.lines
 	bySender, other := s.bySender, s.otherSender
+	period := now.Sub(s.since)
 	s.connections, s.datagrams, s.lines = 0, 0, 0
 	s.bySender, s.otherSender = nil, 0
+	s.since = now
 	s.mu.Unlock()
 
 	if connections == 0 && datagrams == 0 && lines == 0 {

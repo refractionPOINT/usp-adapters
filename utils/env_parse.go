@@ -11,9 +11,6 @@ import (
 
 var arrayIndexRE = regexp.MustCompile(`(.+)\[(\d+)\]$`)
 
-// bracketRE matches any "name[...]" path element, valid index or not.
-var bracketRE = regexp.MustCompile(`^(.+)\[([^\]]*)\]$`)
-
 // maxCLIIndex bounds list indexes given on the CLI, so a typo such as
 // "list[100000000]=x" fails instead of allocating a huge list.
 const maxCLIIndex = 10000
@@ -47,11 +44,13 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 		fieldType := lookupFieldType(fieldTypes, pathElems)
 
 		for i, v := range pathElems {
-			// A malformed index on a list field ("list[-1]", "list[x]") would
-			// otherwise become an unknown key and be silently ignored.
-			if m := bracketRE.FindStringSubmatch(v); len(m) == 3 && !arrayIndexRE.MatchString(v) {
-				if t := lookupFieldType(fieldTypes, append(append([]string{}, pathElems[:i]...), m[1])); t != nil && t.Kind() == reflect.Slice {
-					return fmt.Errorf("%s: invalid list index %q", varPath, m[2])
+			// Anything after a list field's name other than one valid index
+			// ("list[-1]", "list[x]", "list[0", "list[0]x") would otherwise
+			// become an unknown key and be silently ignored. Brackets in map
+			// keys are not affected: a map key is not a known field.
+			if b := strings.IndexByte(v, '['); b > 0 && !arrayIndexRE.MatchString(v) {
+				if t := lookupFieldType(fieldTypes, append(append([]string{}, pathElems[:i]...), v[:b])); t != nil && t.Kind() == reflect.Slice {
+					return fmt.Errorf("%s: invalid list index in %q", varPath, v)
 				}
 			}
 			if matches := arrayIndexRE.FindStringSubmatch(v); len(matches) == 3 {
@@ -130,8 +129,8 @@ func lookupFieldType(fieldTypes map[string]reflect.Type, pathElems []string) ref
 	plain := make([]string, len(pathElems))
 	lastIndexed := false
 	for i, e := range pathElems {
-		if m := bracketRE.FindStringSubmatch(e); len(m) == 3 {
-			plain[i] = m[1]
+		if b := strings.IndexByte(e, '['); b > 0 {
+			plain[i] = e[:b]
 			lastIndexed = i == len(pathElems)-1
 			continue
 		}

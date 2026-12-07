@@ -542,6 +542,8 @@ func TestParseCLIRejectsMalformedListIndexes(t *testing.T) {
 		"items[]=a",
 		"items[999999999999999999999]=a",
 		"items[10001]=a",
+		"items[0=a",
+		"items[0]x=a",
 	} {
 		var out S
 		if err := ParseCLI("", []string{arg}, &out); err == nil {

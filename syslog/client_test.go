@@ -594,7 +594,10 @@ func TestTCPShortRecordsAndSplitLastByte(t *testing.T) {
 
 	_, err = conn.Write([]byte("<13>code 40"))
 	require.NoError(t, err)
-	time.Sleep(50 * time.Millisecond) // let the adapter read the first part on its own
+	// Best effort to make the adapter read the first part on its own; the
+	// split itself is covered deterministically by the tokenizer's
+	// TestStreamTokenizerEverySplit.
+	time.Sleep(50 * time.Millisecond)
 	_, err = conn.Write([]byte("4\n"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return sink.count() == 3 }, eventuallyTimeout, eventuallyTick)

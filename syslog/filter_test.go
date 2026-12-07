@@ -244,6 +244,7 @@ func TestFilterConfigBlankYAMLEntryRejected(t *testing.T) {
 		{"allowed_sources[1]=10.0.0.1"},
 		{"allowed_sources[-1]=10.0.0.1"},
 		{"allowed_sources[999999999999999999999]=10.0.0.1"},
+		{"allowed_sources[0=10.0.0.1"},
 	} {
 		var c SyslogConfig
 		require.Error(t, utils.ParseCLI("", args, &c), "%v", args)
@@ -611,8 +612,9 @@ func TestSourceAndPatternFiltersCombine(t *testing.T) {
 
 func TestDropReportFormatAndReset(t *testing.T) {
 	t.Parallel()
-	var s dropStats
-	require.Equal(t, "", s.takeReport(time.Minute), "nothing dropped, nothing to report")
+	t0 := time.Now()
+	s := dropStats{since: t0}
+	require.Equal(t, "", s.takeReport(t0), "nothing dropped, nothing to report")
 
 	// 12 senders with distinct counts; the report names the top 10.
 	for i := 1; i <= 12; i++ {
@@ -624,12 +626,12 @@ func TestDropReportFormatAndReset(t *testing.T) {
 	s.add(dropConnection, netip.MustParseAddr("192.0.2.12"))
 	s.add(dropDatagram, netip.Addr{})
 
-	got := s.takeReport(5 * time.Minute)
+	got := s.takeReport(t0.Add(5 * time.Minute))
 	require.Equal(t, "syslog filter dropped 1 connections, 1 datagrams and 78 lines in the last 5m0s (top senders: "+
 		"192.0.2.12=13, 192.0.2.11=11, 192.0.2.10=10, 192.0.2.9=9, 192.0.2.8=8, 192.0.2.7=7, 192.0.2.6=6, "+
 		"192.0.2.5=5, 192.0.2.4=4, 192.0.2.3=3, 3 more senders=4)", got)
 	require.Contains(t, got, "(top senders: 192.0.2.12=13, ")
-	require.Equal(t, "", s.takeReport(time.Minute), "counters reset after a report")
+	require.Equal(t, "", s.takeReport(t0.Add(6*time.Minute)), "counters reset after a report")
 }
 
 func TestDropReportBoundsTrackedSenders(t *testing.T) {
@@ -648,7 +650,7 @@ func TestDropReportBoundsTrackedSenders(t *testing.T) {
 	require.Equal(t, uint64(50), s.otherSender)
 	s.mu.Unlock()
 
-	got := s.takeReport(time.Minute)
+	got := s.takeReport(time.Now())
 	require.True(t, strings.HasPrefix(got, fmt.Sprintf("syslog filter dropped 0 connections, %d datagrams and 0 lines", n+1)), got)
 	require.Contains(t, got, "10.0.0.0=2, ")
 	require.Contains(t, got, fmt.Sprintf("%d more senders=%d", maxTrackedSenders-maxReportedSenders, maxTrackedSenders-maxReportedSenders))
@@ -830,7 +832,12 @@ func TestCloseFromWarningCallback(t *testing.T) {
 			defer conn.Close()
 			_, err = conn.Write([]byte("<13>drop me"))
 			require.NoError(t, err)
-			require.Eventually(t, func() bool { return a.dropCounts().lines == 1 }, eventuallyTimeout, eventuallyTick)
+			if !periodic {
+				// No periodic report resets the counter in this case.
+				require.Eventually(t, func() bool { return a.dropCounts().lines == 1 }, eventuallyTimeout, eventuallyTick)
+			}
+			// In the periodic case, the report reaching the callback (which
+			// then closes the adapter) is itself the proof of the drop.
 
 			done := make(chan struct{})
 			go func() {

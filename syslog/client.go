@@ -50,13 +50,11 @@ type SyslogAdapter struct {
 	uspClient    uspSink
 	writeTimeout time.Duration
 
-	filter       *syslogFilter // nil when no filtering is configured
-	drops        dropStats
-	reportEvery  time.Duration
-	lastReportMu sync.Mutex
-	lastReport   time.Time
-	stopReport   chan struct{} // closed by Close to stop the drop reporter
-	closeOnce    sync.Once
+	filter      *syslogFilter // nil when no filtering is configured
+	drops       dropStats
+	reportEvery time.Duration
+	stopReport  chan struct{} // closed by Close to stop the drop reporter
+	closeOnce   sync.Once
 }
 
 type SyslogConfig struct {
@@ -186,7 +184,7 @@ func newSyslogAdapter(ctx context.Context, conf SyslogConfig, sink uspSink) (*Sy
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("syslog filter active: %d allowed sources, %d denied sources, %d drop patterns",
 			len(a.filter.allowed), len(a.filter.denied), len(a.filter.dropPatterns)))
 		a.reportEvery = dropReportInterval
-		a.lastReport = time.Now()
+		a.drops.since = time.Now()
 		a.stopReport = make(chan struct{})
 		go a.reportDrops()
 	}
@@ -221,7 +219,9 @@ func (a *SyslogAdapter) Close() error {
 	// The final drop report comes last, so it also counts what the
 	// connection handlers dropped while the adapter was draining. Close
 	// does not wait for the periodic reporter: it may be inside the
-	// OnWarning callback, and that callback may itself call Close.
+	// OnWarning callback, and that callback may itself call Close. So a
+	// periodic report already under way may reach OnWarning just after
+	// Close returns; drops are counted once either way.
 	if a.filter != nil {
 		a.closeOnce.Do(func() { close(a.stopReport) })
 		a.logDropReport()
@@ -362,12 +362,7 @@ func (a *SyslogAdapter) reportDrops() {
 
 // logDropReport logs the drops since the previous report, if any.
 func (a *SyslogAdapter) logDropReport() {
-	now := time.Now()
-	a.lastReportMu.Lock()
-	period := now.Sub(a.lastReport)
-	a.lastReport = now
-	a.lastReportMu.Unlock()
-	if msg := a.drops.takeReport(period); msg != "" && a.conf.ClientOptions.OnWarning != nil {
+	if msg := a.drops.takeReport(time.Now()); msg != "" && a.conf.ClientOptions.OnWarning != nil {
 		a.conf.ClientOptions.OnWarning(msg)
 	}
 }
