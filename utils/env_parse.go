@@ -11,6 +11,13 @@ import (
 
 var arrayIndexRE = regexp.MustCompile(`(.+)\[(\d+)\]$`)
 
+// bracketRE matches any "name[...]" path element, valid index or not.
+var bracketRE = regexp.MustCompile(`^(.+)\[([^\]]*)\]$`)
+
+// maxCLIIndex bounds list indexes given on the CLI, so a typo such as
+// "list[100000000]=x" fails instead of allocating a huge list.
+const maxCLIIndex = 10000
+
 // Parses a list of tokens (like from a CLI) into
 // a struct, using json.Unmarshal. Simplifies the
 // population of configuration structs via CLI
@@ -40,10 +47,17 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 		fieldType := lookupFieldType(fieldTypes, pathElems)
 
 		for i, v := range pathElems {
+			// A malformed index on a list field ("list[-1]", "list[x]") would
+			// otherwise become an unknown key and be silently ignored.
+			if m := bracketRE.FindStringSubmatch(v); len(m) == 3 && !arrayIndexRE.MatchString(v) {
+				if t := lookupFieldType(fieldTypes, append(append([]string{}, pathElems[:i]...), m[1])); t != nil && t.Kind() == reflect.Slice {
+					return fmt.Errorf("%s: invalid list index %q", varPath, m[2])
+				}
+			}
 			if matches := arrayIndexRE.FindStringSubmatch(v); len(matches) == 3 {
 				index, err := strconv.Atoi(matches[2])
-				if err != nil {
-					continue
+				if err != nil || index > maxCLIIndex {
+					return fmt.Errorf("%s: list index %s out of range (max %d)", varPath, matches[2], maxCLIIndex)
 				}
 				actualKey := matches[1]
 				existing, ok := tmp[actualKey]
@@ -116,7 +130,7 @@ func lookupFieldType(fieldTypes map[string]reflect.Type, pathElems []string) ref
 	plain := make([]string, len(pathElems))
 	lastIndexed := false
 	for i, e := range pathElems {
-		if m := arrayIndexRE.FindStringSubmatch(e); len(m) == 3 {
+		if m := bracketRE.FindStringSubmatch(e); len(m) == 3 {
 			plain[i] = m[1]
 			lastIndexed = i == len(pathElems)-1
 			continue

@@ -50,12 +50,13 @@ type SyslogAdapter struct {
 	uspClient    uspSink
 	writeTimeout time.Duration
 
-	filter      *syslogFilter // nil when no filtering is configured
-	drops       dropStats
-	reportEvery time.Duration
-	stopReport  chan struct{} // closed by Close to stop the drop reporter
-	reportDone  chan struct{} // closed when the drop reporter has exited
-	closeOnce   sync.Once
+	filter       *syslogFilter // nil when no filtering is configured
+	drops        dropStats
+	reportEvery  time.Duration
+	lastReportMu sync.Mutex
+	lastReport   time.Time
+	stopReport   chan struct{} // closed by Close to stop the drop reporter
+	closeOnce    sync.Once
 }
 
 type SyslogConfig struct {
@@ -185,8 +186,8 @@ func newSyslogAdapter(ctx context.Context, conf SyslogConfig, sink uspSink) (*Sy
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("syslog filter active: %d allowed sources, %d denied sources, %d drop patterns",
 			len(a.filter.allowed), len(a.filter.denied), len(a.filter.dropPatterns)))
 		a.reportEvery = dropReportInterval
+		a.lastReport = time.Now()
 		a.stopReport = make(chan struct{})
-		a.reportDone = make(chan struct{})
 		go a.reportDrops()
 	}
 
@@ -218,13 +219,13 @@ func (a *SyslogAdapter) Close() error {
 	err2 := a.uspClient.Drain(1 * time.Minute)
 	_, err3 := utils.CloseUSP(a.uspClient, a.conf.ClientOptions)
 	// The final drop report comes last, so it also counts what the
-	// connection handlers dropped while the adapter was draining.
-	a.closeOnce.Do(func() {
-		if a.stopReport != nil {
-			close(a.stopReport)
-			<-a.reportDone
-		}
-	})
+	// connection handlers dropped while the adapter was draining. Close
+	// does not wait for the periodic reporter: it may be inside the
+	// OnWarning callback, and that callback may itself call Close.
+	if a.filter != nil {
+		a.closeOnce.Do(func() { close(a.stopReport) })
+		a.logDropReport()
+	}
 	return errors.Join(err1, err2, err3)
 }
 
@@ -344,30 +345,30 @@ func (a *SyslogAdapter) handleDatagrams() {
 }
 
 // reportDrops logs, every reportEvery, what the filter dropped, so an
-// operator can confirm the filter does what they meant. It logs a last
-// report when the adapter closes.
+// operator can confirm the filter does what they meant. Close logs the last
+// report.
 func (a *SyslogAdapter) reportDrops() {
-	defer close(a.reportDone)
 	ticker := time.NewTicker(a.reportEvery)
 	defer ticker.Stop()
-	last := time.Now()
-	report := func() {
-		now := time.Now()
-		if msg := a.drops.takeReport(now.Sub(last)); msg != "" {
-			if a.conf.ClientOptions.OnWarning != nil {
-				a.conf.ClientOptions.OnWarning(msg)
-			}
-		}
-		last = now
-	}
 	for {
 		select {
 		case <-ticker.C:
-			report()
+			a.logDropReport()
 		case <-a.stopReport:
-			report()
 			return
 		}
+	}
+}
+
+// logDropReport logs the drops since the previous report, if any.
+func (a *SyslogAdapter) logDropReport() {
+	now := time.Now()
+	a.lastReportMu.Lock()
+	period := now.Sub(a.lastReport)
+	a.lastReport = now
+	a.lastReportMu.Unlock()
+	if msg := a.drops.takeReport(period); msg != "" && a.conf.ClientOptions.OnWarning != nil {
+		a.conf.ClientOptions.OnWarning(msg)
 	}
 }
 

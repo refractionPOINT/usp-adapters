@@ -2,6 +2,7 @@ package usp_syslog
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -49,25 +50,45 @@ const (
 	maxReportedSenders = 10
 )
 
-// filterList is a list of filter entries. It refuses null or blank entries
-// in YAML, which would otherwise decode to an empty list: a templated
-// "allowed_sources: [ ]" item that rendered blank must not turn an allow
-// list into "accept everyone".
+// filterList is a list of filter entries that refuses null entries, in YAML
+// (including aliases to null and blank "- " items) and in JSON (which the
+// CLI/env parser also goes through). Decoded into a plain []string, a null
+// entry silently disappears or becomes "", and an allow list whose entries
+// all disappeared would mean "accept everyone". A null or missing list is
+// the same as an empty one: the option is not set.
 type filterList []string
 
 func (l *filterList) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind == yaml.SequenceNode {
-		for i, c := range n.Content {
-			if c.Kind == yaml.ScalarNode && c.Tag == "!!null" {
-				return fmt.Errorf("line %d: entry %d is empty", c.Line, i)
-			}
-		}
-	}
-	var s []string
-	if err := n.Decode(&s); err != nil {
+	var raw []*string
+	if err := n.Decode(&raw); err != nil {
 		return err
 	}
-	*l = s
+	return l.set(raw)
+}
+
+func (l *filterList) UnmarshalJSON(b []byte) error {
+	// Decode into a fresh slice: decoding into the existing one could keep
+	// a previous value where the new list has a null.
+	var raw []*string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	return l.set(raw)
+}
+
+func (l *filterList) set(raw []*string) error {
+	if raw == nil {
+		*l = nil
+		return nil
+	}
+	out := make(filterList, 0, len(raw))
+	for i, s := range raw {
+		if s == nil {
+			return fmt.Errorf("entry %d is empty", i)
+		}
+		out = append(out, *s)
+	}
+	*l = out
 	return nil
 }
 

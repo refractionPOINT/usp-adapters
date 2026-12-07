@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,6 +216,8 @@ func TestFilterConfigBlankYAMLEntryRejected(t *testing.T) {
 		"allowed_sources:\n  - 10.0.0.0/8\n  - ~\n",
 		"denied_sources:\n  -\n",
 		"drop_patterns: [null]\n",
+		"empty: &nil null\nallowed_sources: [*nil]\n",
+		"empty: &nil\nallowed_sources:\n  - 10.0.0.1\n  - *nil\n",
 	} {
 		var c SyslogConfig
 		err := yaml.Unmarshal([]byte(doc), &c)
@@ -222,10 +225,31 @@ func TestFilterConfigBlankYAMLEntryRejected(t *testing.T) {
 		require.Contains(t, err.Error(), "is empty", doc)
 	}
 
-	// JSON nulls decode to "" and are refused by validation.
-	var j SyslogConfig
-	require.NoError(t, json.Unmarshal([]byte(`{"port":514,"allowed_sources":[null]}`), &j))
-	j.ClientOptions = testClientOptions(t)
+	// JSON null entries are refused, also when the key repeats (the last
+	// value must not inherit entries from the first).
+	for _, doc := range []string{
+		`{"port":514,"allowed_sources":[null]}`,
+		`{"port":514,"allowed_sources":["10.0.0.1",null]}`,
+		`{"allowed_sources":["10.0.0.1"],"allowed_sources":[null]}`,
+	} {
+		var j SyslogConfig
+		require.ErrorContains(t, json.Unmarshal([]byte(doc), &j), "entry", doc)
+	}
+	var rep SyslogConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"allowed_sources":["10.0.0.1","10.0.0.2"],"allowed_sources":["10.0.0.3"]}`), &rep))
+	require.Equal(t, filterList{"10.0.0.3"}, rep.AllowedSources, "a repeated key replaces the list")
+
+	// CLI/env: a gap or a malformed index is an error, not a shorter list.
+	for _, args := range [][]string{
+		{"allowed_sources[1]=10.0.0.1"},
+		{"allowed_sources[-1]=10.0.0.1"},
+		{"allowed_sources[999999999999999999999]=10.0.0.1"},
+	} {
+		var c SyslogConfig
+		require.Error(t, utils.ParseCLI("", args, &c), "%v", args)
+	}
+	// An empty string entry decodes and is refused by validation.
+	j := SyslogConfig{ClientOptions: testClientOptions(t), Port: 514, AllowedSources: filterList{""}}
 	require.ErrorContains(t, j.Validate(), "allowed_sources[0]: empty entry")
 
 	// A missing key, a null value or an empty list mean "not set".
@@ -774,4 +798,53 @@ func TestDropReportWithoutWarningCallback(t *testing.T) {
 	require.Eventually(t, func() bool { return sink.count() == 1 && a.dropCounts().lines == 1 },
 		eventuallyTimeout, eventuallyTick)
 	require.NotPanics(t, func() { _ = a.Close() })
+}
+
+// TestCloseFromWarningCallback checks a warning callback that closes the
+// adapter (from a periodic or the final drop report) does not deadlock.
+func TestCloseFromWarningCallback(t *testing.T) {
+	prev := dropReportInterval
+	t.Cleanup(func() { dropReportInterval = prev })
+
+	for _, periodic := range []bool{true, false} {
+		t.Run(fmt.Sprintf("periodic=%v", periodic), func(t *testing.T) {
+			dropReportInterval = 50 * time.Millisecond
+			if !periodic {
+				dropReportInterval = time.Hour // only the final report fires
+			}
+			sink := &captureSink{}
+			var self atomic.Pointer[SyslogAdapter]
+			closed := make(chan error, 2)
+			a, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
+				c.IsUDP = true
+				c.DropPatterns = []string{`drop`}
+				c.ClientOptions.OnWarning = func(msg string) {
+					if strings.HasPrefix(msg, "syslog filter dropped") {
+						closed <- self.Load().Close()
+					}
+				}
+			})
+			self.Store(a)
+			conn, err := net.Dial("udp", addr)
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = conn.Write([]byte("<13>drop me"))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return a.dropCounts().lines == 1 }, eventuallyTimeout, eventuallyTick)
+
+			done := make(chan struct{})
+			go func() {
+				if !periodic {
+					_ = a.Close()
+				}
+				<-closed
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(eventuallyTimeout):
+				t.Fatal("Close from the warning callback deadlocked")
+			}
+		})
+	}
 }

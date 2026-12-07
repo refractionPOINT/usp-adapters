@@ -21,7 +21,9 @@ func (t *StreamTokenizer) Add(data []byte) ([][]byte, error) {
 			// Found a newline, so we can use what we
 			// have accumulated before plus this as
 			// a message.
-			if i-1 > dataStart {
+			// Everything since the previous token (or the start of this
+			// read) belongs to the record, even a single byte.
+			if i > dataStart {
 				t.currentData = append(t.currentData, data[dataStart:i]...)
 				if t.MaxSize != 0 && len(t.currentData) > t.MaxSize {
 					t.currentData = nil

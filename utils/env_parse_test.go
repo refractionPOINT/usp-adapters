@@ -528,3 +528,34 @@ func TestParseCLIArrayIndexGaps(t *testing.T) {
 		t.Errorf("expected a namespace collision error")
 	}
 }
+
+// TestParseCLIRejectsMalformedListIndexes: a malformed index on a list field
+// used to be ignored, silently leaving the list empty.
+func TestParseCLIRejectsMalformedListIndexes(t *testing.T) {
+	type S struct {
+		Items []string          `json:"items"`
+		Extra map[string]string `json:"extra"`
+	}
+	for _, arg := range []string{
+		"items[-1]=a",
+		"items[x]=a",
+		"items[]=a",
+		"items[999999999999999999999]=a",
+		"items[10001]=a",
+	} {
+		var out S
+		if err := ParseCLI("", []string{arg}, &out); err == nil {
+			t.Errorf("%s: expected an error, got %#v", arg, out)
+		}
+	}
+	// The largest allowed index works.
+	var ok S
+	if err := ParseCLI("", []string{"items[10000]=a"}, &ok); err != nil || len(ok.Items) != 10001 || ok.Items[10000] != "a" {
+		t.Errorf("items[10000]: %v, len %d", err, len(ok.Items))
+	}
+	// Brackets in a map key are not list indexes and still work.
+	var m S
+	if err := ParseCLI("", []string{"extra.key[x]=v"}, &m); err != nil || m.Extra["key[x]"] != "v" {
+		t.Errorf("map key with brackets: %v, %#v", err, m.Extra)
+	}
+}
