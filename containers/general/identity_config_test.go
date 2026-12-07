@@ -31,8 +31,8 @@ func TestSensorIdentityFileConfig(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(configs) == 0 {
-					t.Fatal("loader returned no configurations")
+				if len(configs) != 1 {
+					t.Fatalf("loader returned %d configurations, want 1", len(configs))
 				}
 				for _, config := range configs {
 					assertIdentityConfig(t, config, identity)

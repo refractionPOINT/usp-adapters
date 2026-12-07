@@ -36,8 +36,8 @@ func TestAdapterTransportTimeoutsStayDisabled(t *testing.T) {
 				t.Fatal(err)
 			}
 			configs, err := parseConfigsFromFile(path)
-			if err != nil || len(configs) == 0 {
-				t.Fatalf("expected at least one decoded config, got %d, %v", len(configs), err)
+			if err != nil || len(configs) != 1 {
+				t.Fatalf("expected exactly one decoded config, got %d, %v", len(configs), err)
 			}
 			for _, config := range configs {
 				check(t, config.Stdin.ClientOptions)
