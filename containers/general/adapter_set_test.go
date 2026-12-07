@@ -12,6 +12,10 @@ import (
 // It is never reached when the code works.
 const failAfter = 10 * time.Second
 
+// shutdownBlockedCheck is how long a test watches that shutdown stays blocked
+// behind a reload in progress.
+const shutdownBlockedCheck = 100 * time.Millisecond
+
 type fakeAdapter struct {
 	method string
 	config Configuration
@@ -50,10 +54,16 @@ type fakeStarter struct {
 	shouldFail func(method string, c Configuration) bool
 	// gate, when set, blocks each start until it receives.
 	gate chan struct{}
+	// blocked, when set along with gate, receives each time a start begins
+	// to wait for the gate.
+	blocked chan struct{}
 }
 
 func (s *fakeStarter) start(method string, c Configuration) (USPClient, chan struct{}, error) {
 	if s.gate != nil {
+		if s.blocked != nil {
+			s.blocked <- struct{}{}
+		}
 		<-s.gate
 	}
 	s.mu.Lock()
@@ -362,20 +372,38 @@ func TestUnexpectedStopOfReloadedAdapterIsReported(t *testing.T) {
 func TestShutdownWaitsForReloadInProgress(t *testing.T) {
 	starter := &fakeStarter{}
 	set, r, _ := setupReloader(t, nil, starter)
+	data := mustData(t, `{"sensor_type": "syslog", "syslog": {"port": 1600}}`)
 	starter.gate = make(chan struct{})
+	starter.blocked = make(chan struct{}, 1)
 
 	applied := make(chan struct{})
 	go func() {
 		defer close(applied)
-		r.apply(mustData(t, `{"sensor_type": "syslog", "syslog": {"port": 1600}}`))
+		r.apply(data)
 	}()
-	// The reload holds the swap lock once the previous adapter is out
-	// of the set.
-	waitFor(t, func() bool { return trackedCount(set) == 0 }, "previous adapter removed by the reload")
+	// The reload is now inside the start of the new adapter, holding the
+	// swap lock, with the previous adapter already out of the set.
+	waitClosed(t, starter.blocked, "reload reaching the start of the new adapter")
 
 	closed := make(chan error, 1)
 	go func() { closed <- set.closeAll() }()
 
+	// Shutdown must not complete while the reload is in progress. A
+	// negative check can only wait a bounded time: it can never fail a
+	// correct implementation, only miss a broken one.
+	select {
+	case <-closed:
+		t.Fatal("shutdown finished while a reload was in progress")
+	case <-time.After(shutdownBlockedCheck):
+	}
+	set.mu.Lock()
+	isClosing := set.closing
+	set.mu.Unlock()
+	if isClosing {
+		t.Fatal("shutdown started closing the set while a reload was in progress")
+	}
+
+	// Let the reload finish: shutdown then closes the new adapter.
 	starter.gate <- struct{}{}
 	waitClosed(t, applied, "reload")
 	select {
@@ -384,20 +412,9 @@ func TestShutdownWaitsForReloadInProgress(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(failAfter):
-		t.Fatal("shutdown did not finish")
+		t.Fatal("shutdown did not finish once the reload ended")
 	}
 	if starter.last().closes() != 1 {
 		t.Fatal("adapter started by the reload in progress was not closed at shutdown")
-	}
-}
-
-func waitFor(t *testing.T, cond func() bool, what string) {
-	t.Helper()
-	deadline := time.Now().Add(failAfter)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not happen", what)
-		}
-		time.Sleep(time.Millisecond)
 	}
 }
