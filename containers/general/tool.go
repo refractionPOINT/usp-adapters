@@ -173,16 +173,24 @@ func main() {
 		os.Exit(1)
 		return
 	}
-	mCurrentlyRunning := sync.Mutex{}
-	clients := []USPClient{}
-	chRunnings := make(chan struct{})
+	adapters := newAdapterSet()
 	healthCheckPortRequested := 0
 	for _, config := range configsToRun {
+		// The adapter type of a cloud-managed config comes from that
+		// config: it must not change the type of the configs after it.
+		adapterMethod := method
 		// If an OID and GUID are specified, we will start a conf update client
 		// to update the config in real time.
 		showConfig := true
 		var confUpdateClient *confupdateclient.ConfUpdateClient
+		var localConfig []byte
 		if config.Cloud.ConfGUID != "" && config.Cloud.OID != "" {
+			// Every cloud config update applies to the local config as it
+			// is now, before the first cloud config is applied to it.
+			if localConfig, err = json.Marshal(config); err != nil {
+				logError("error encoding local config, cloud config updates will apply to an empty config: %v", err)
+				localConfig = nil
+			}
 			var confData map[string]interface{}
 			confUpdateClient, confData, err = confupdateclient.NewConfUpdateClient(config.Cloud.OID, config.Cloud.ConfGUID, &limacharlie.LCLoggerZerolog{})
 			if err != nil {
@@ -194,71 +202,30 @@ func main() {
 				logError("error unmarshalling conf update: %v", err)
 				exitProcess(1)
 			}
-			method = config.SensorType
+			adapterMethod = config.SensorType
 			showConfig = config.Cloud.ShowConfig
 		}
 
-		log("starting adapter: %s", method)
-		client, chRunning, err := runAdapter(context.Background(), method, *config, showConfig)
+		log("starting adapter: %s", adapterMethod)
+		client, chRunning, err := runAdapter(context.Background(), adapterMethod, *config, showConfig)
 		if err != nil {
 			logError("error running adapter: %v", err)
 			exitProcess(1)
 		}
-		mCurrentlyRunning.Lock()
-		clients = append(clients, client)
-		mCurrentlyRunning.Unlock()
-		go func() {
-			<-chRunning
-			// Check if the client is still in the list.
-			// If it is not, it means that we are stopping
-			// the client in a controlled way and want to
-			// keep going.
-			isFound := false
-			mCurrentlyRunning.Lock()
-			for _, c := range clients {
-				if c == client {
-					isFound = true
-				}
-			}
-			mCurrentlyRunning.Unlock()
-			if !isFound {
-				return
-			}
-			chRunnings <- struct{}{}
-		}()
+		running := adapters.track(client, chRunning)
 		if config.Healthcheck != 0 {
 			healthCheckPortRequested = config.Healthcheck
 		}
 		if confUpdateClient != nil {
 			log("watching for conf updates")
+			start := func(m string, c Configuration) (USPClient, chan struct{}, error) {
+				return runAdapter(context.Background(), m, c, c.Cloud.ShowConfig)
+			}
+			reloader := newCloudReloader(adapters, start, newCloudConfigDecoder(localConfig), running, adapterMethod, *config)
 			go func() {
 				defer confUpdateClient.Close()
 
-				newConfig := Configuration{}
-				if err := confUpdateClient.WatchForChanges(1*time.Minute, func(data map[string]interface{}) {
-					if err := limacharlie.Dict(data).UnMarshalToStruct(&newConfig); err != nil {
-						logError("error unmarshalling conf update: %v", err)
-					}
-					log("stopping previous adapter")
-					// Remove the previous client from the list.
-					mCurrentlyRunning.Lock()
-					for i, c := range clients {
-						if c == client {
-							clients = append(clients[:i], clients[i+1:]...)
-						}
-					}
-					mCurrentlyRunning.Unlock()
-
-					if err := client.Close(); err != nil {
-						logError("error closing client: %v", err)
-					}
-
-					// Wait for the client to be closed.
-					<-chRunning
-
-					log("starting new adapter")
-					client, chRunning, err = runAdapter(context.Background(), method, newConfig, showConfig)
-				}); err != nil {
+				if err := confUpdateClient.WatchForChanges(1*time.Minute, reloader.apply); err != nil {
 					logError("error watching for conf updates: %v", err)
 				}
 			}()
@@ -280,15 +247,12 @@ func main() {
 	case <-osSignals:
 		log("received signal to exit")
 		break
-	case <-chRunnings:
+	case <-adapters.chStopped:
 		log("client stopped")
 		break
 	}
-	for _, client := range clients {
-		if err := client.Close(); err != nil {
-			logError("error closing client: %v", err)
-			exitProcess(1)
-		}
+	if err := adapters.closeAll(); err != nil {
+		exitProcess(1)
 	}
 	// Report repeats still folded in the limiters before exiting.
 	flushLogLimiters(true)
