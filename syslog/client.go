@@ -23,6 +23,7 @@ const (
 	defaultWriteTimeout = 60 * 10
 	udpBufferSize       = 64 * 1024
 	readBufferSize      = 16 * 1024
+	maxDatagramSize     = 64 * 1024
 )
 
 // tlsHandshakeTimeout bounds how long a TLS client may take to complete the
@@ -67,13 +68,15 @@ type SyslogConfig struct {
 	MutualTlsCertPath string                  `json:"mutual_tls_cert,omitempty" yaml:"mutual_tls_cert,omitempty"`
 	WriteTimeoutSec   uint64                  `json:"write_timeout_sec,omitempty" yaml:"write_timeout_sec,omitempty"`
 
-	// Filtering, applied before anything is sent to LimaCharlie. See filter.go.
-	// IPs or CIDR ranges. When set, only these senders are accepted.
-	AllowedSources []string `json:"allowed_sources,omitempty" yaml:"allowed_sources,omitempty"`
+	// Filtering, applied before anything is sent to LimaCharlie, to reduce
+	// ingestion. Not a security boundary: UDP source addresses can be
+	// spoofed. See filter.go.
+	// IPs or CIDR ranges. When non-empty, only these senders are accepted.
+	AllowedSources filterList `json:"allowed_sources,omitempty" yaml:"allowed_sources,omitempty"`
 	// IPs or CIDR ranges always dropped, even if also in AllowedSources.
-	DeniedSources []string `json:"denied_sources,omitempty" yaml:"denied_sources,omitempty"`
+	DeniedSources filterList `json:"denied_sources,omitempty" yaml:"denied_sources,omitempty"`
 	// Regular expressions (RE2); a line matching any of them is dropped.
-	DropPatterns []string `json:"drop_patterns,omitempty" yaml:"drop_patterns,omitempty"`
+	DropPatterns filterList `json:"drop_patterns,omitempty" yaml:"drop_patterns,omitempty"`
 }
 
 func (c *SyslogConfig) Validate() error {
@@ -212,14 +215,16 @@ func (a *SyslogAdapter) Close() error {
 	} else {
 		err1 = a.udpListener.Close()
 	}
+	err2 := a.uspClient.Drain(1 * time.Minute)
+	_, err3 := utils.CloseUSP(a.uspClient, a.conf.ClientOptions)
+	// The final drop report comes last, so it also counts what the
+	// connection handlers dropped while the adapter was draining.
 	a.closeOnce.Do(func() {
 		if a.stopReport != nil {
 			close(a.stopReport)
 			<-a.reportDone
 		}
 	})
-	err2 := a.uspClient.Drain(1 * time.Minute)
-	_, err3 := utils.CloseUSP(a.uspClient, a.conf.ClientOptions)
 	return errors.Join(err1, err2, err3)
 }
 
@@ -318,7 +323,9 @@ func (a *SyslogAdapter) handleDatagrams() {
 		conn.Close()
 	}()
 
-	readBuffer := make([]byte, readBufferSize)
+	// Large enough for any UDP datagram, so a record is never truncated
+	// (which would also hide part of it from drop_patterns).
+	readBuffer := make([]byte, maxDatagramSize)
 	for atomic.LoadUint32(&a.isRunning) == 1 {
 		sizeRead, from, err := conn.ReadFromUDPAddrPort(readBuffer)
 		if err != nil {
@@ -347,7 +354,9 @@ func (a *SyslogAdapter) reportDrops() {
 	report := func() {
 		now := time.Now()
 		if msg := a.drops.takeReport(now.Sub(last)); msg != "" {
-			a.conf.ClientOptions.OnWarning(msg)
+			if a.conf.ClientOptions.OnWarning != nil {
+				a.conf.ClientOptions.OnWarning(msg)
+			}
 		}
 		last = now
 	}

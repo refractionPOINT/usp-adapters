@@ -8,6 +8,7 @@ package usp_syslog
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -22,8 +23,9 @@ import (
 )
 
 const (
-	senderAllowed = "127.0.0.2"
-	senderDenied  = "127.0.0.3"
+	senderAllowed   = "127.0.0.2"
+	senderDenied    = "127.0.0.3"
+	senderAllowedV4 = "127.0.0.4"
 )
 
 func dialTCPFrom(t *testing.T, src, addr string) net.Conn {
@@ -94,7 +96,6 @@ func TestFilterConfigParsesSources(t *testing.T) {
 			"2001:db8:ffff::1",
 			"::ffff:192.0.2.20",       // IPv4-mapped forms are stored as IPv4
 			"::ffff:198.51.100.0/120", // = 198.51.100.0/24
-			"fe80::1%eth0",            // the zone is not part of the match
 		},
 		DeniedSources: []string{"192.0.2.0/30"},
 		DropPatterns:  []string{`\bnoisy\b`, `(?i)debug`},
@@ -109,7 +110,6 @@ func TestFilterConfigParsesSources(t *testing.T) {
 		netip.MustParsePrefix("2001:db8:ffff::1/128"),
 		netip.MustParsePrefix("192.0.2.20/32"),
 		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("fe80::1/128"),
 	}, f.allowed)
 	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/30")}, f.denied)
 	require.Len(t, f.dropPatterns, 2)
@@ -138,6 +138,8 @@ func TestFilterConfigRejectsInvalidEntries(t *testing.T) {
 		{"mapped prefix shorter than 96", SyslogConfig{DeniedSources: []string{"::ffff:0:0/95"}}, "use an IPv4 CIDR range"},
 		{"bad regex", SyslogConfig{DropPatterns: []string{"ok", "(unclosed"}}, "drop_patterns[1]: invalid regular expression"},
 		{"empty regex", SyslogConfig{DropPatterns: []string{""}}, "drop_patterns[0]: empty pattern"},
+		{"ipv6 zone", SyslogConfig{AllowedSources: []string{"fe80::1%eth0"}}, "IPv6 zones are not supported"},
+		{"ipv6 zone in cidr", SyslogConfig{DeniedSources: []string{"fe80::%eth0/64"}}, "denied_sources[0]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,9 +175,9 @@ denied_sources:
 drop_patterns:
   - '\bnoisy-host\.example\.com\b'
 `), &fromYAML))
-	require.Equal(t, []string{"10.0.0.0/8", "192.0.2.5"}, fromYAML.AllowedSources)
-	require.Equal(t, []string{"10.9.9.9"}, fromYAML.DeniedSources)
-	require.Equal(t, []string{`\bnoisy-host\.example\.com\b`}, fromYAML.DropPatterns)
+	require.Equal(t, filterList{"10.0.0.0/8", "192.0.2.5"}, fromYAML.AllowedSources)
+	require.Equal(t, filterList{"10.9.9.9"}, fromYAML.DeniedSources)
+	require.Equal(t, filterList{`\bnoisy-host\.example\.com\b`}, fromYAML.DropPatterns)
 
 	var fromCLI SyslogConfig
 	require.NoError(t, utils.ParseCLI("", []string{
@@ -188,6 +190,62 @@ drop_patterns:
 	require.Equal(t, fromYAML.AllowedSources, fromCLI.AllowedSources)
 	require.Equal(t, fromYAML.DeniedSources, fromCLI.DeniedSources)
 	require.Equal(t, fromYAML.DropPatterns, fromCLI.DropPatterns)
+
+	// A pattern that looks like a number or a boolean stays a string on the CLI.
+	var numeric SyslogConfig
+	require.NoError(t, utils.ParseCLI("", []string{"drop_patterns[0]=404", "drop_patterns[1]=true"}, &numeric))
+	require.Equal(t, filterList{"404", "true"}, numeric.DropPatterns)
+
+	// JSON (cloud-managed records and config files).
+	var fromJSON SyslogConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"port":514,"allowed_sources":["10.0.0.0/8","192.0.2.5"],"denied_sources":["10.9.9.9"],"drop_patterns":["\\bnoisy-host\\.example\\.com\\b"]}`), &fromJSON))
+	require.Equal(t, fromYAML.AllowedSources, fromJSON.AllowedSources)
+	require.Equal(t, fromYAML.DeniedSources, fromJSON.DeniedSources)
+	require.Equal(t, fromYAML.DropPatterns, fromJSON.DropPatterns)
+}
+
+// TestFilterConfigBlankYAMLEntryRejected covers a list item left blank (a
+// template that rendered nothing): YAML would decode it to an empty list,
+// silently turning an allow list into "accept everyone". It must be an error.
+func TestFilterConfigBlankYAMLEntryRejected(t *testing.T) {
+	t.Parallel()
+	for _, doc := range []string{
+		"allowed_sources: [null]\n",
+		"allowed_sources:\n  - \n",
+		"allowed_sources:\n  - 10.0.0.0/8\n  - ~\n",
+		"denied_sources:\n  -\n",
+		"drop_patterns: [null]\n",
+	} {
+		var c SyslogConfig
+		err := yaml.Unmarshal([]byte(doc), &c)
+		require.Error(t, err, doc)
+		require.Contains(t, err.Error(), "is empty", doc)
+	}
+
+	// JSON nulls decode to "" and are refused by validation.
+	var j SyslogConfig
+	require.NoError(t, json.Unmarshal([]byte(`{"port":514,"allowed_sources":[null]}`), &j))
+	j.ClientOptions = testClientOptions(t)
+	require.ErrorContains(t, j.Validate(), "allowed_sources[0]: empty entry")
+
+	// A missing key, a null value or an empty list mean "not set".
+	for _, doc := range []string{"port: 514\n", "allowed_sources:\n", "allowed_sources: []\n"} {
+		var c SyslogConfig
+		require.NoError(t, yaml.Unmarshal([]byte(doc), &c), doc)
+		f, err := newSyslogFilter(&c)
+		require.NoError(t, err)
+		require.Nil(t, f, doc)
+	}
+}
+
+func TestDropPatternsIgnoreTrailingLineEnd(t *testing.T) {
+	t.Parallel()
+	f, err := newSyslogFilter(&SyslogConfig{DropPatterns: []string{`noise$`}})
+	require.NoError(t, err)
+	for _, l := range []string{"<13>x noise", "<13>x noise\n", "<13>x noise\r\n", "<13>x noise\r"} {
+		require.True(t, f.dropsLine([]byte(l)), "%q", l)
+	}
+	require.False(t, f.dropsLine([]byte("<13>x noise and more\n")))
 }
 
 // --- source matching ----------------------------------------------------------------
@@ -342,13 +400,12 @@ func TestUDPSourceFilter(t *testing.T) {
 	}
 	_, err := outside.Write([]byte(syslogLine("fw3.example.com", "outside")))
 	require.NoError(t, err)
-	// Loopback delivers datagrams in send order to the adapter's one socket,
-	// so once this one ships, every datagram above has been handled.
 	marker := syslogLine("fw1.example.com", "allowed")
 	_, err = allowed.Write([]byte(marker))
 	require.NoError(t, err)
 
-	require.Eventually(t, func() bool { return sink.count() == 1 }, eventuallyTimeout, eventuallyTick)
+	require.Eventually(t, func() bool { return sink.count() == 1 && a.dropCounts().datagrams == 6 },
+		eventuallyTimeout, eventuallyTick)
 	require.Equal(t, []string{marker}, sink.textPayloads())
 	c := a.dropCounts()
 	require.Equal(t, uint64(6), c.datagrams)
@@ -359,9 +416,10 @@ func TestUDPSourceFilter(t *testing.T) {
 // --- dual stack and IPv6 ----------------------------------------------------------
 
 // TestDualStackListenerMatchesIPv4Rules listens on all interfaces (a
-// dual-stack socket, where IPv4 senders can show up as ::ffff:a.b.c.d) and
-// checks IPv4 rules still match IPv4 senders, and IPv6 senders are matched
-// against IPv6 rules.
+// dual-stack socket where the host has IPv6, on which IPv4 senders show up as
+// ::ffff:a.b.c.d) and checks IPv4 rules, in either spelling, match IPv4
+// senders. IPv6 senders are covered by TestSenderAddrNormalization, without
+// sockets: CI containers have no IPv6 loopback.
 func TestDualStackListenerMatchesIPv4Rules(t *testing.T) {
 	t.Parallel()
 	for _, udp := range []bool{false, true} {
@@ -371,13 +429,12 @@ func TestDualStackListenerMatchesIPv4Rules(t *testing.T) {
 			a, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
 				c.Interface = "" // all interfaces, dual stack
 				c.IsUDP = udp
-				c.AllowedSources = []string{senderAllowed, "::1"}
+				c.AllowedSources = []string{senderAllowed, senderAllowedV4}
 				c.DeniedSources = []string{"::ffff:" + senderAllowed} // same host, mapped form: denies it
 			})
 			_, port, err := net.SplitHostPort(addr)
 			require.NoError(t, err)
 			v4 := net.JoinHostPort("127.0.0.1", port)
-			v6 := net.JoinHostPort("::1", port)
 
 			send := func(src, dst, line string) {
 				if udp {
@@ -394,17 +451,48 @@ func TestDualStackListenerMatchesIPv4Rules(t *testing.T) {
 			send(senderAllowed, v4, syslogLine("fw1.example.com", "v4 denied by mapped rule"))
 			// 127.0.0.3 is not allowed: dropped.
 			send(senderDenied, v4, syslogLine("fw2.example.com", "v4 not allowed"))
-			// ::1 is allowed: ships.
-			line := syslogLine("fw6.example.com", "v6 allowed")
-			send("::1", v6, line)
+			// 127.0.0.4 is allowed: it ships.
+			line4 := syslogLine("fw4.example.com", "v4 allowed")
+			send(senderAllowedV4, v4, line4)
 
 			require.Eventually(t, func() bool { return sink.count() == 1 }, eventuallyTimeout, eventuallyTick)
-			require.Equal(t, []string{line}, sink.textPayloads())
+			require.Equal(t, []string{line4}, sink.textPayloads())
 			require.Eventually(t, func() bool {
 				c := a.dropCounts()
 				return c.bySender[senderAllowed] == 1 && c.bySender[senderDenied] == 1
 			}, eventuallyTimeout, eventuallyTick, "senders must be reported as plain IPv4: %v", a.dropCounts().bySender)
+			require.Equal(t, uint64(0), a.dropCounts().bySender[senderAllowedV4], "the allowed IPv4 sender is never dropped")
 		})
+	}
+}
+
+// TestSenderAddrNormalization covers how a connection's peer address becomes
+// the sender the rules see: IPv6 kept as is, IPv4-mapped turned into IPv4,
+// zones removed, and non-IP addresses unknown.
+func TestSenderAddrNormalization(t *testing.T) {
+	t.Parallel()
+	f, err := newSyslogFilter(&SyslogConfig{
+		AllowedSources: []string{"2001:db8::/32", "10.0.0.0/8"},
+		DeniedSources:  []string{"2001:db8::bad"},
+	})
+	require.NoError(t, err)
+	cases := []struct {
+		addr    net.Addr
+		want    string
+		allowed bool
+	}{
+		{&net.TCPAddr{IP: net.ParseIP("2001:db8::5"), Port: 1}, "2001:db8::5", true},
+		{&net.UDPAddr{IP: net.ParseIP("2001:db8::bad"), Port: 1}, "2001:db8::bad", false},
+		{&net.UDPAddr{IP: net.ParseIP("2001:db9::5"), Port: 1}, "2001:db9::5", false},
+		{&net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"}, "fe80::1", false},
+		{&net.TCPAddr{IP: net.ParseIP("::ffff:10.1.2.3"), Port: 1}, "10.1.2.3", true},
+		{&net.UDPAddr{IP: net.IPv4(10, 1, 2, 3).To16(), Port: 1}, "10.1.2.3", true},
+		{&net.UnixAddr{Name: "/tmp/x", Net: "unix"}, "invalid IP", false},
+	}
+	for _, tc := range cases {
+		got := senderAddr(tc.addr)
+		require.Equal(t, tc.want, got.String(), "%v", tc.addr)
+		require.Equal(t, tc.allowed, f.allowsSource(got), "%v", tc.addr)
 	}
 }
 
@@ -513,9 +601,10 @@ func TestDropReportFormatAndReset(t *testing.T) {
 	s.add(dropDatagram, netip.Addr{})
 
 	got := s.takeReport(5 * time.Minute)
-	require.Equal(t, "syslog filter dropped 1 connections, 1 datagrams and 78 lines in the last 5m0s (by sender: "+
+	require.Equal(t, "syslog filter dropped 1 connections, 1 datagrams and 78 lines in the last 5m0s (top senders: "+
 		"192.0.2.12=13, 192.0.2.11=11, 192.0.2.10=10, 192.0.2.9=9, 192.0.2.8=8, 192.0.2.7=7, 192.0.2.6=6, "+
 		"192.0.2.5=5, 192.0.2.4=4, 192.0.2.3=3, 3 more senders=4)", got)
+	require.Contains(t, got, "(top senders: 192.0.2.12=13, ")
 	require.Equal(t, "", s.takeReport(time.Minute), "counters reset after a report")
 }
 
@@ -539,7 +628,7 @@ func TestDropReportBoundsTrackedSenders(t *testing.T) {
 	require.True(t, strings.HasPrefix(got, fmt.Sprintf("syslog filter dropped 0 connections, %d datagrams and 0 lines", n+1)), got)
 	require.Contains(t, got, "10.0.0.0=2, ")
 	require.Contains(t, got, fmt.Sprintf("%d more senders=%d", maxTrackedSenders-maxReportedSenders, maxTrackedSenders-maxReportedSenders))
-	require.True(t, strings.HasSuffix(got, "untracked senders=50)"), got)
+	require.True(t, strings.HasSuffix(got, ", drops from untracked senders=50)"), got)
 }
 
 // TestDropReportLoggedOnClose checks the last report is logged when the
@@ -568,7 +657,7 @@ func TestDropReportLoggedOnClose(t *testing.T) {
 	}
 	require.Len(t, reports, 1)
 	require.Contains(t, reports[0], "dropped 1 connections, 0 datagrams and 0 lines")
-	require.Contains(t, reports[0], "by sender: "+senderDenied+"=1)")
+	require.Contains(t, reports[0], "top senders: "+senderDenied+"=1)")
 }
 
 // TestDropReportPeriodic shortens the report interval (so it is not parallel:
@@ -576,6 +665,7 @@ func TestDropReportLoggedOnClose(t *testing.T) {
 // report is logged per interval with drops, and none for an interval without.
 func TestDropReportPeriodic(t *testing.T) {
 	prev := dropReportInterval
+	t.Cleanup(func() { dropReportInterval = prev })
 	dropReportInterval = 100 * time.Millisecond
 	sink := &captureSink{}
 	rec := &warningRecorder{}
@@ -639,4 +729,49 @@ func TestNoFilterNoReporter(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return sink.count() == 1 }, eventuallyTimeout, eventuallyTick)
 	require.Equal(t, []string{line}, sink.textPayloads())
+}
+
+// TestUDPLargeDatagramFullyMatched sends a datagram larger than the 16KiB
+// TCP read buffer: it ships whole, and a pattern matching past 16KiB drops it.
+func TestUDPLargeDatagramFullyMatched(t *testing.T) {
+	t.Parallel()
+	sink := &captureSink{}
+	a, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
+		c.IsUDP = true
+		c.DropPatterns = []string{`DROPME$`}
+	})
+	conn, err := net.Dial("udp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	body := strings.Repeat("A", 40*1024)
+	dropped := "<13>Jun 11 09:00:00 fw1.example.com app[1]: " + body + " DROPME\n"
+	kept := "<13>Jun 11 09:00:01 fw1.example.com app[1]: " + body + " KEEP"
+	_, err = conn.Write([]byte(dropped))
+	require.NoError(t, err)
+	_, err = conn.Write([]byte(kept))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return sink.count() == 1 && a.dropCounts().lines == 1 },
+		eventuallyTimeout, eventuallyTick)
+	require.Equal(t, []string{kept}, sink.textPayloads(), "a large datagram ships whole")
+}
+
+// TestDropReportWithoutWarningCallback checks an embedder that sets no
+// OnWarning callback does not crash when a drop report is due.
+func TestDropReportWithoutWarningCallback(t *testing.T) {
+	t.Parallel()
+	sink := &captureSink{}
+	a, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
+		c.DropPatterns = []string{`drop`}
+		c.ClientOptions.OnWarning = nil
+	})
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("<13>drop me\n<13>keep me\n"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sink.count() == 1 && a.dropCounts().lines == 1 },
+		eventuallyTimeout, eventuallyTick)
+	require.NotPanics(t, func() { _ = a.Close() })
 }

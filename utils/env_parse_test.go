@@ -473,3 +473,58 @@ func TestBuildFieldTypesMapWithComplexTypes(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCLIStringSliceElementsStayStrings covers []string elements whose
+// value looks like a number or a boolean (a regex "404", a pattern "true"):
+// they must decode as strings, also inside a slice of structs.
+func TestParseCLIStringSliceElementsStayStrings(t *testing.T) {
+	type Inner struct {
+		Name string `json:"name"`
+	}
+	type S struct {
+		Patterns []string `json:"patterns"`
+		Ports    []int    `json:"ports"`
+		Inners   []Inner  `json:"inners"`
+	}
+	var out S
+	err := ParseCLI("", []string{
+		"patterns[0]=404",
+		"patterns[1]=true",
+		"patterns[2]=^\\d+$",
+		"ports[0]=514",
+		"inners[0].name=1234",
+	}, &out)
+	if err != nil {
+		t.Fatalf("ParseCLI(): %v", err)
+	}
+	if want := []string{"404", "true", `^\d+$`}; !reflect.DeepEqual(out.Patterns, want) {
+		t.Errorf("patterns: got %#v, want %#v", out.Patterns, want)
+	}
+	if want := []int{514}; !reflect.DeepEqual(out.Ports, want) {
+		t.Errorf("ports: got %#v, want %#v", out.Ports, want)
+	}
+	if want := []Inner{{Name: "1234"}}; !reflect.DeepEqual(out.Inners, want) {
+		t.Errorf("inners: got %#v, want %#v", out.Inners, want)
+	}
+}
+
+// TestParseCLIArrayIndexGaps covers indexes given out of order or with gaps,
+// which used to grow the list by one element only and then panic.
+func TestParseCLIArrayIndexGaps(t *testing.T) {
+	type S struct {
+		Items []string `json:"items"`
+	}
+	var out S
+	if err := ParseCLI("", []string{"items[0]=a", "items[3]=d", "items[1]=b", "items[2]=c"}, &out); err != nil {
+		t.Fatalf("ParseCLI(): %v", err)
+	}
+	if want := []string{"a", "b", "c", "d"}; !reflect.DeepEqual(out.Items, want) {
+		t.Errorf("got %#v, want %#v", out.Items, want)
+	}
+
+	// A plain key and an indexed key with the same name collide: error, no panic.
+	var bad S
+	if err := ParseCLI("", []string{"items.x=a", "items[0]=b"}, &bad); err == nil {
+		t.Errorf("expected a namespace collision error")
+	}
+}

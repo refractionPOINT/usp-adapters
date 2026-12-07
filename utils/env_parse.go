@@ -37,9 +37,7 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 			pathElems = append([]string{prefix}, pathElems...)
 		}
 
-		// Get the full path for type lookup
-		fullPath := strings.Join(pathElems, ".")
-		fieldType := fieldTypes[fullPath]
+		fieldType := lookupFieldType(fieldTypes, pathElems)
 
 		for i, v := range pathElems {
 			if matches := arrayIndexRE.FindStringSubmatch(v); len(matches) == 3 {
@@ -50,15 +48,16 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 				actualKey := matches[1]
 				existing, ok := tmp[actualKey]
 				if !ok {
-					tmp[actualKey] = make([]interface{}, index+1)
-					existing = tmp[actualKey]
+					existing = []interface{}{}
 				}
-				existingArray := existing.([]interface{})
-				if len(existingArray) <= index {
-					for x := len(existingArray); x <= index; x++ {
-						tmp[actualKey] = append(existingArray, nil)
-					}
+				existingArray, ok := existing.([]interface{})
+				if !ok {
+					return fmt.Errorf("namespace collision: %v", v)
 				}
+				for len(existingArray) <= index {
+					existingArray = append(existingArray, nil)
+				}
+				tmp[actualKey] = existingArray
 				if i == len(pathElems)-1 {
 					// Convert value based on field type
 					convertedVal := convertValue(val, fieldType)
@@ -106,6 +105,30 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 		return err
 	}
 	return nil
+}
+
+// lookupFieldType returns the type of the value a CLI path sets. Array
+// indexes are not part of the type map's keys, so they are removed for the
+// lookup; when the path ends on an index ("list[0]"), the type is the
+// slice's element type. Without this, a []string element such as "404" or
+// "true" would be guessed into a number or a boolean and fail to decode.
+func lookupFieldType(fieldTypes map[string]reflect.Type, pathElems []string) reflect.Type {
+	plain := make([]string, len(pathElems))
+	lastIndexed := false
+	for i, e := range pathElems {
+		if m := arrayIndexRE.FindStringSubmatch(e); len(m) == 3 {
+			plain[i] = m[1]
+			lastIndexed = i == len(pathElems)-1
+			continue
+		}
+		plain[i] = e
+		lastIndexed = false
+	}
+	t := fieldTypes[strings.Join(plain, ".")]
+	if t != nil && lastIndexed && t.Kind() == reflect.Slice {
+		return t.Elem()
+	}
+	return t
 }
 
 // buildFieldTypesMap recursively builds a map of JSON tag paths to their corresponding types

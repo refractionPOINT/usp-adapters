@@ -1,6 +1,7 @@
 package usp_syslog
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Filtering lets the operator decide, in the adapter's configuration, which
@@ -21,9 +24,13 @@ import (
 //   - denied_sources: senders (IPs or CIDR ranges) that are always dropped,
 //     even when they also match allowed_sources.
 //   - drop_patterns: regular expressions (RE2 syntax) matched against each raw
-//     syslog line; a line matching any of them is dropped. This covers senders
-//     that reach the adapter through a relay, where the sender address is the
-//     relay's and the original host only appears in the syslog header.
+//     syslog line, without its trailing CR/LF; a line matching any of them is
+//     dropped. This covers senders that reach the adapter through a relay,
+//     where the sender address is the relay's and the original host only
+//     appears in the syslog header.
+//
+// An empty list is the same as not setting the option. These options reduce
+// ingestion; they are not a security boundary (UDP senders can be spoofed).
 //
 // A TCP or TLS connection from a dropped sender is closed as soon as it is
 // accepted, before any TLS handshake or read. A UDP datagram from a dropped
@@ -41,6 +48,28 @@ const (
 	// maxReportedSenders is how many of the top senders a report names.
 	maxReportedSenders = 10
 )
+
+// filterList is a list of filter entries. It refuses null or blank entries
+// in YAML, which would otherwise decode to an empty list: a templated
+// "allowed_sources: [ ]" item that rendered blank must not turn an allow
+// list into "accept everyone".
+type filterList []string
+
+func (l *filterList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.SequenceNode {
+		for i, c := range n.Content {
+			if c.Kind == yaml.ScalarNode && c.Tag == "!!null" {
+				return fmt.Errorf("line %d: entry %d is empty", c.Line, i)
+			}
+		}
+	}
+	var s []string
+	if err := n.Decode(&s); err != nil {
+		return err
+	}
+	*l = s
+	return nil
+}
 
 type syslogFilter struct {
 	allowed      []netip.Prefix
@@ -96,6 +125,9 @@ func parseSources(field string, entries []string) ([]netip.Prefix, error) {
 			if p, err = netip.ParsePrefix(s); err != nil {
 				return nil, fmt.Errorf("%s[%d]: %q is not an IP address or CIDR range: %v", field, i, s, err)
 			}
+			if p.Addr().Zone() != "" {
+				return nil, fmt.Errorf("%s[%d]: %q: IPv6 zones are not supported", field, i, s)
+			}
 			if p.Addr().Is4In6() {
 				if p.Bits() < 96 {
 					return nil, fmt.Errorf("%s[%d]: %q mixes IPv4-mapped and IPv6 addresses; use an IPv4 CIDR range", field, i, s)
@@ -107,7 +139,10 @@ func parseSources(field string, entries []string) ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s[%d]: %q is not an IP address or CIDR range (host names are not supported): %v", field, i, s, err)
 			}
-			a = a.Unmap().WithZone("")
+			if a.Zone() != "" {
+				return nil, fmt.Errorf("%s[%d]: %q: IPv6 zones are not supported", field, i, s)
+			}
+			a = a.Unmap()
 			p = netip.PrefixFrom(a, a.BitLen())
 		}
 		out = append(out, p.Masked())
@@ -143,11 +178,15 @@ func (f *syslogFilter) allowsSource(a netip.Addr) bool {
 	return !prefixesContain(f.denied, a)
 }
 
-// dropsLine reports whether a line matches one of the drop patterns.
+// dropsLine reports whether a line matches one of the drop patterns. The
+// line is matched without its trailing CR/LF, so a pattern anchored with $
+// behaves the same over TCP (where the framing LF is already stripped) and
+// UDP (where senders often end the datagram with LF or CRLF).
 func (f *syslogFilter) dropsLine(line []byte) bool {
-	if f == nil {
+	if f == nil || len(f.dropPatterns) == 0 {
 		return false
 	}
+	line = bytes.TrimRight(line, "\r\n")
 	for _, re := range f.dropPatterns {
 		if re.Match(line) {
 			return true
@@ -256,9 +295,9 @@ func (s *dropStats) takeReport(period time.Duration) string {
 	}
 	if other > 0 {
 		// Senders past maxTrackedSenders: their drops are counted, not named.
-		parts = append(parts, fmt.Sprintf("untracked senders=%d", other))
+		parts = append(parts, fmt.Sprintf("drops from untracked senders=%d", other))
 	}
 
-	return fmt.Sprintf("syslog filter dropped %d connections, %d datagrams and %d lines in the last %s (by sender: %s)",
+	return fmt.Sprintf("syslog filter dropped %d connections, %d datagrams and %d lines in the last %s (top senders: %s)",
 		connections, datagrams, lines, period.Round(time.Second), strings.Join(parts, ", "))
 }
