@@ -175,60 +175,25 @@ func main() {
 	}
 	adapters := newAdapterSet()
 	healthCheckPortRequested := 0
-	for _, config := range configsToRun {
-		// The adapter type of a cloud-managed config comes from that
-		// config: it must not change the type of the configs after it.
-		adapterMethod := method
-		// If an OID and GUID are specified, we will start a conf update client
-		// to update the config in real time.
-		showConfig := true
-		var confUpdateClient *confupdateclient.ConfUpdateClient
-		var localConfig []byte
-		if config.Cloud.ConfGUID != "" && config.Cloud.OID != "" {
-			// Every cloud config update applies to the local config as it
-			// is now, before the first cloud config is applied to it.
-			if localConfig, err = json.Marshal(config); err != nil {
-				logError("error encoding local config, cloud config updates will apply to an empty config: %v", err)
-				localConfig = nil
-			}
-			var confData map[string]interface{}
-			confUpdateClient, confData, err = confupdateclient.NewConfUpdateClient(config.Cloud.OID, config.Cloud.ConfGUID, &limacharlie.LCLoggerZerolog{})
+	starter := &configStarter{
+		set: adapters,
+		newWatcher: func(oid, confGUID string) (confWatcher, map[string]interface{}, error) {
+			c, data, err := confupdateclient.NewConfUpdateClient(oid, confGUID, &limacharlie.LCLoggerZerolog{})
 			if err != nil {
-				logError("error creating conf update client: %v", err)
-				exitProcess(1)
+				return nil, nil, err
 			}
-			// Use this new config to run the adapter.
-			if err := limacharlie.Dict(confData).UnMarshalToStruct(config); err != nil {
-				logError("error unmarshalling conf update: %v", err)
-				exitProcess(1)
-			}
-			adapterMethod = config.SensorType
-			showConfig = config.Cloud.ShowConfig
-		}
-
-		log("starting adapter: %s", adapterMethod)
-		client, chRunning, err := runAdapter(context.Background(), adapterMethod, *config, showConfig)
-		if err != nil {
-			logError("error running adapter: %v", err)
+			return c, data, nil
+		},
+		run: func(m string, c Configuration, showConfig bool) (USPClient, chan struct{}, error) {
+			return runAdapter(context.Background(), m, c, showConfig)
+		},
+	}
+	for _, config := range configsToRun {
+		if err := starter.startConfig(method, config); err != nil {
 			exitProcess(1)
 		}
-		running := adapters.track(client, chRunning)
 		if config.Healthcheck != 0 {
 			healthCheckPortRequested = config.Healthcheck
-		}
-		if confUpdateClient != nil {
-			log("watching for conf updates")
-			start := func(m string, c Configuration) (USPClient, chan struct{}, error) {
-				return runAdapter(context.Background(), m, c, c.Cloud.ShowConfig)
-			}
-			reloader := newCloudReloader(adapters, start, newCloudConfigDecoder(localConfig), running, adapterMethod, *config)
-			go func() {
-				defer confUpdateClient.Close()
-
-				if err := confUpdateClient.WatchForChanges(1*time.Minute, reloader.apply); err != nil {
-					logError("error watching for conf updates: %v", err)
-				}
-			}()
 		}
 	}
 
