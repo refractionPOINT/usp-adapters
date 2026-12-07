@@ -473,3 +473,91 @@ func TestBuildFieldTypesMapWithComplexTypes(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCLIStringSliceElementsStayStrings covers []string elements whose
+// value looks like a number or a boolean (a regex "404", a pattern "true"):
+// they must decode as strings, also inside a slice of structs.
+func TestParseCLIStringSliceElementsStayStrings(t *testing.T) {
+	type Inner struct {
+		Name string `json:"name"`
+	}
+	type S struct {
+		Patterns []string `json:"patterns"`
+		Ports    []int    `json:"ports"`
+		Inners   []Inner  `json:"inners"`
+	}
+	var out S
+	err := ParseCLI("", []string{
+		"patterns[0]=404",
+		"patterns[1]=true",
+		"patterns[2]=^\\d+$",
+		"ports[0]=514",
+		"inners[0].name=1234",
+	}, &out)
+	if err != nil {
+		t.Fatalf("ParseCLI(): %v", err)
+	}
+	if want := []string{"404", "true", `^\d+$`}; !reflect.DeepEqual(out.Patterns, want) {
+		t.Errorf("patterns: got %#v, want %#v", out.Patterns, want)
+	}
+	if want := []int{514}; !reflect.DeepEqual(out.Ports, want) {
+		t.Errorf("ports: got %#v, want %#v", out.Ports, want)
+	}
+	if want := []Inner{{Name: "1234"}}; !reflect.DeepEqual(out.Inners, want) {
+		t.Errorf("inners: got %#v, want %#v", out.Inners, want)
+	}
+}
+
+// TestParseCLIArrayIndexGaps covers indexes given out of order or with gaps,
+// which used to grow the list by one element only and then panic.
+func TestParseCLIArrayIndexGaps(t *testing.T) {
+	type S struct {
+		Items []string `json:"items"`
+	}
+	var out S
+	if err := ParseCLI("", []string{"items[0]=a", "items[3]=d", "items[1]=b", "items[2]=c"}, &out); err != nil {
+		t.Fatalf("ParseCLI(): %v", err)
+	}
+	if want := []string{"a", "b", "c", "d"}; !reflect.DeepEqual(out.Items, want) {
+		t.Errorf("got %#v, want %#v", out.Items, want)
+	}
+
+	// A plain key and an indexed key with the same name collide: error, no panic.
+	var bad S
+	if err := ParseCLI("", []string{"items.x=a", "items[0]=b"}, &bad); err == nil {
+		t.Errorf("expected a namespace collision error")
+	}
+}
+
+// TestParseCLIRejectsMalformedListIndexes: a malformed index on a list field
+// used to be ignored, silently leaving the list empty.
+func TestParseCLIRejectsMalformedListIndexes(t *testing.T) {
+	type S struct {
+		Items []string          `json:"items"`
+		Extra map[string]string `json:"extra"`
+	}
+	for _, arg := range []string{
+		"items[-1]=a",
+		"items[x]=a",
+		"items[]=a",
+		"items[999999999999999999999]=a",
+		"items[10001]=a",
+		"items[0=a",
+		"items[0]x=a",
+	} {
+		var out S
+		if err := ParseCLI("", []string{arg}, &out); err == nil {
+			t.Errorf("%s: expected an error, got %#v", arg, out)
+		}
+	}
+	// The largest allowed index works.
+	var ok S
+	if err := ParseCLI("", []string{"items[10000]=a"}, &ok); err != nil || len(ok.Items) != 10001 || ok.Items[10000] != "a" {
+		t.Errorf("items[10000]: %v, len %d", err, len(ok.Items))
+	}
+	// Brackets in a map key are not list indexes and still work.
+	var m S
+	if err := ParseCLI("", []string{"extra.key[x]=v"}, &m); err != nil || m.Extra["key[x]"] != "v" {
+		t.Errorf("map key with brackets: %v, %#v", err, m.Extra)
+	}
+}

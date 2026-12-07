@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 const (
 	defaultWriteTimeout = 60 * 10
 	udpBufferSize       = 64 * 1024
+	readBufferSize      = 16 * 1024
+	maxDatagramSize     = 64 * 1024
 )
 
 // tlsHandshakeTimeout bounds how long a TLS client may take to complete the
@@ -46,6 +49,12 @@ type SyslogAdapter struct {
 	isRunning    uint32
 	uspClient    uspSink
 	writeTimeout time.Duration
+
+	filter      *syslogFilter // nil when no filtering is configured
+	drops       dropStats
+	reportEvery time.Duration
+	stopReport  chan struct{} // closed by Close to stop the drop reporter
+	closeOnce   sync.Once
 }
 
 type SyslogConfig struct {
@@ -57,6 +66,16 @@ type SyslogConfig struct {
 	SslKeyPath        string                  `json:"ssl_key" yaml:"ssl_key"`
 	MutualTlsCertPath string                  `json:"mutual_tls_cert,omitempty" yaml:"mutual_tls_cert,omitempty"`
 	WriteTimeoutSec   uint64                  `json:"write_timeout_sec,omitempty" yaml:"write_timeout_sec,omitempty"`
+
+	// Filtering, applied before anything is sent to LimaCharlie, to reduce
+	// ingestion. Not a security boundary: UDP source addresses can be
+	// spoofed. See filter.go.
+	// IPs or CIDR ranges. When non-empty, only these senders are accepted.
+	AllowedSources filterList `json:"allowed_sources,omitempty" yaml:"allowed_sources,omitempty"`
+	// IPs or CIDR ranges always dropped, even if also in AllowedSources.
+	DeniedSources filterList `json:"denied_sources,omitempty" yaml:"denied_sources,omitempty"`
+	// Regular expressions (RE2); a line matching any of them is dropped.
+	DropPatterns filterList `json:"drop_patterns,omitempty" yaml:"drop_patterns,omitempty"`
 }
 
 func (c *SyslogConfig) Validate() error {
@@ -65,6 +84,9 @@ func (c *SyslogConfig) Validate() error {
 	}
 	if c.Port == 0 {
 		return errors.New("missing port")
+	}
+	if _, err := newSyslogFilter(c); err != nil {
+		return err
 	}
 	return nil
 }
@@ -91,10 +113,15 @@ func newSyslogAdapter(ctx context.Context, conf SyslogConfig, sink uspSink) (*Sy
 		return nil, nil, errors.New("ssl cannot be enabled for udp")
 	}
 
+	filter, err := newSyslogFilter(&a.conf)
+	if err != nil {
+		return nil, nil, err
+	}
+	a.filter = filter
+
 	addr := fmt.Sprintf("%s:%d", conf.Interface, conf.Port)
 	var l net.Listener
 	var ul *net.UDPConn
-	var err error
 	if conf.SslCertPath != "" && conf.SslKeyPath != "" {
 		var cert tls.Certificate
 		cert, err = tls.LoadX509KeyPair(conf.SslCertPath, conf.SslKeyPath)
@@ -153,13 +180,22 @@ func newSyslogAdapter(ctx context.Context, conf SyslogConfig, sink uspSink) (*Sy
 	a.listener = l
 	a.udpListener = ul
 
+	if a.filter != nil {
+		a.conf.ClientOptions.DebugLog(fmt.Sprintf("syslog filter active: %d allowed sources, %d denied sources, %d drop patterns",
+			len(a.filter.allowed), len(a.filter.denied), len(a.filter.dropPatterns)))
+		a.reportEvery = dropReportInterval
+		a.drops.since = time.Now()
+		a.stopReport = make(chan struct{})
+		go a.reportDrops()
+	}
+
 	chStopped := make(chan struct{})
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		defer close(chStopped)
 		if conf.IsUDP {
-			a.handleConnection(a.udpListener, true)
+			a.handleDatagrams()
 		} else {
 			a.handleTCPConnections()
 		}
@@ -180,6 +216,16 @@ func (a *SyslogAdapter) Close() error {
 	}
 	err2 := a.uspClient.Drain(1 * time.Minute)
 	_, err3 := utils.CloseUSP(a.uspClient, a.conf.ClientOptions)
+	// The final drop report comes last, so it also counts what the
+	// connection handlers dropped while the adapter was draining. Close
+	// does not wait for the periodic reporter: it may be inside the
+	// OnWarning callback, and that callback may itself call Close. So a
+	// periodic report already under way may reach OnWarning just after
+	// Close returns; drops are counted once either way.
+	if a.filter != nil {
+		a.closeOnce.Do(func() { close(a.stopReport) })
+		a.logDropReport()
+	}
 	return errors.Join(err1, err2, err3)
 }
 
@@ -196,6 +242,13 @@ func (a *SyslogAdapter) handleTCPConnections() {
 		if err != nil {
 			break
 		}
+		if sender := senderAddr(conn.RemoteAddr()); !a.filter.allowsSource(sender) {
+			// Refused before any TLS handshake or read: nothing from this
+			// sender reaches LimaCharlie.
+			conn.Close()
+			a.drops.add(dropConnection, sender)
+			continue
+		}
 		a.connMutex.Lock()
 		if atomic.LoadUint32(&a.isRunning) == 0 {
 			a.connMutex.Unlock()
@@ -206,12 +259,12 @@ func (a *SyslogAdapter) handleTCPConnections() {
 		a.connMutex.Unlock()
 		go func() {
 			defer a.wg.Done()
-			a.handleConnection(conn, false)
+			a.handleConnection(conn)
 		}()
 	}
 }
 
-func (a *SyslogAdapter) handleConnection(conn net.Conn, isDatagram bool) {
+func (a *SyslogAdapter) handleConnection(conn net.Conn) {
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("handling new connection from %+v", conn.RemoteAddr()))
 	defer func() {
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("connection from %+v leaving", conn.RemoteAddr()))
@@ -234,7 +287,7 @@ func (a *SyslogAdapter) handleConnection(conn net.Conn, isDatagram bool) {
 		tlsConn.SetDeadline(time.Time{})
 	}
 
-	readBufferSize := 1024 * 16
+	sender := senderAddr(conn.RemoteAddr())
 	st := utils.StreamTokenizer{
 		ExpectedSize: readBufferSize * 2,
 		Token:        0x0a,
@@ -250,26 +303,76 @@ func (a *SyslogAdapter) handleConnection(conn net.Conn, isDatagram bool) {
 			return
 		}
 
-		data := readBuffer[:sizeRead]
-
-		if isDatagram {
-			// Datagram syslog contains one record per datagram.
-			a.handleLine(data)
-			continue
-		}
-
-		chunks, err := st.Add(data)
+		chunks, err := st.Add(readBuffer[:sizeRead])
 		if err != nil {
 			a.conf.ClientOptions.OnError(fmt.Errorf("tokenizer: %v", err))
 		}
 		for _, chunk := range chunks {
-			a.handleLine(chunk)
+			a.handleLine(chunk, sender)
 		}
 	}
 }
 
-func (a *SyslogAdapter) handleLine(line []byte) {
+// handleDatagrams reads the UDP socket. Datagram syslog contains one record
+// per datagram, and each datagram carries its own sender address, which the
+// source filter checks.
+func (a *SyslogAdapter) handleDatagrams() {
+	conn := a.udpListener
+	a.conf.ClientOptions.DebugLog(fmt.Sprintf("listening for datagrams on %s:%d", a.conf.Interface, a.conf.Port))
+	defer func() {
+		a.conf.ClientOptions.DebugLog(fmt.Sprintf("stopped listening for datagrams on %s:%d", a.conf.Interface, a.conf.Port))
+		conn.Close()
+	}()
+
+	// Large enough for any UDP datagram, so a record is never truncated
+	// (which would also hide part of it from drop_patterns).
+	readBuffer := make([]byte, maxDatagramSize)
+	for atomic.LoadUint32(&a.isRunning) == 1 {
+		sizeRead, from, err := conn.ReadFromUDPAddrPort(readBuffer)
+		if err != nil {
+			if err != io.EOF && atomic.LoadUint32(&a.isRunning) == 1 {
+				a.conf.ClientOptions.OnWarning(fmt.Sprintf("conn.Read(): %v", err))
+			}
+			return
+		}
+		sender := normalizeSender(from.Addr())
+		if !a.filter.allowsSource(sender) {
+			a.drops.add(dropDatagram, sender)
+			continue
+		}
+		a.handleLine(readBuffer[:sizeRead], sender)
+	}
+}
+
+// reportDrops logs, every reportEvery, what the filter dropped, so an
+// operator can confirm the filter does what they meant. Close logs the last
+// report.
+func (a *SyslogAdapter) reportDrops() {
+	ticker := time.NewTicker(a.reportEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			a.logDropReport()
+		case <-a.stopReport:
+			return
+		}
+	}
+}
+
+// logDropReport logs the drops since the previous report, if any.
+func (a *SyslogAdapter) logDropReport() {
+	if msg := a.drops.takeReport(time.Now()); msg != "" && a.conf.ClientOptions.OnWarning != nil {
+		a.conf.ClientOptions.OnWarning(msg)
+	}
+}
+
+func (a *SyslogAdapter) handleLine(line []byte, sender netip.Addr) {
 	if len(line) == 0 {
+		return
+	}
+	if a.filter.dropsLine(line) {
+		a.drops.add(dropLine, sender)
 		return
 	}
 	msg := &protocol.DataMessage{

@@ -11,6 +11,10 @@ import (
 
 var arrayIndexRE = regexp.MustCompile(`(.+)\[(\d+)\]$`)
 
+// maxCLIIndex bounds list indexes given on the CLI, so a typo such as
+// "list[100000000]=x" fails instead of allocating a huge list.
+const maxCLIIndex = 10000
+
 // Parses a list of tokens (like from a CLI) into
 // a struct, using json.Unmarshal. Simplifies the
 // population of configuration structs via CLI
@@ -37,28 +41,36 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 			pathElems = append([]string{prefix}, pathElems...)
 		}
 
-		// Get the full path for type lookup
-		fullPath := strings.Join(pathElems, ".")
-		fieldType := fieldTypes[fullPath]
+		fieldType := lookupFieldType(fieldTypes, pathElems)
 
 		for i, v := range pathElems {
+			// Anything after a list field's name other than one valid index
+			// ("list[-1]", "list[x]", "list[0", "list[0]x") would otherwise
+			// become an unknown key and be silently ignored. Brackets in map
+			// keys are not affected: a map key is not a known field.
+			if b := strings.IndexByte(v, '['); b > 0 && !arrayIndexRE.MatchString(v) {
+				if t := lookupFieldType(fieldTypes, append(append([]string{}, pathElems[:i]...), v[:b])); t != nil && t.Kind() == reflect.Slice {
+					return fmt.Errorf("%s: invalid list index in %q", varPath, v)
+				}
+			}
 			if matches := arrayIndexRE.FindStringSubmatch(v); len(matches) == 3 {
 				index, err := strconv.Atoi(matches[2])
-				if err != nil {
-					continue
+				if err != nil || index > maxCLIIndex {
+					return fmt.Errorf("%s: list index %s out of range (max %d)", varPath, matches[2], maxCLIIndex)
 				}
 				actualKey := matches[1]
 				existing, ok := tmp[actualKey]
 				if !ok {
-					tmp[actualKey] = make([]interface{}, index+1)
-					existing = tmp[actualKey]
+					existing = []interface{}{}
 				}
-				existingArray := existing.([]interface{})
-				if len(existingArray) <= index {
-					for x := len(existingArray); x <= index; x++ {
-						tmp[actualKey] = append(existingArray, nil)
-					}
+				existingArray, ok := existing.([]interface{})
+				if !ok {
+					return fmt.Errorf("namespace collision: %v", v)
 				}
+				for len(existingArray) <= index {
+					existingArray = append(existingArray, nil)
+				}
+				tmp[actualKey] = existingArray
 				if i == len(pathElems)-1 {
 					// Convert value based on field type
 					convertedVal := convertValue(val, fieldType)
@@ -106,6 +118,30 @@ func ParseCLI(prefix string, args []string, out interface{}) error {
 		return err
 	}
 	return nil
+}
+
+// lookupFieldType returns the type of the value a CLI path sets. Array
+// indexes are not part of the type map's keys, so they are removed for the
+// lookup; when the path ends on an index ("list[0]"), the type is the
+// slice's element type. Without this, a []string element such as "404" or
+// "true" would be guessed into a number or a boolean and fail to decode.
+func lookupFieldType(fieldTypes map[string]reflect.Type, pathElems []string) reflect.Type {
+	plain := make([]string, len(pathElems))
+	lastIndexed := false
+	for i, e := range pathElems {
+		if b := strings.IndexByte(e, '['); b > 0 {
+			plain[i] = e[:b]
+			lastIndexed = i == len(pathElems)-1
+			continue
+		}
+		plain[i] = e
+		lastIndexed = false
+	}
+	t := fieldTypes[strings.Join(plain, ".")]
+	if t != nil && lastIndexed && t.Kind() == reflect.Slice {
+		return t.Elem()
+	}
+	return t
 }
 
 // buildFieldTypesMap recursively builds a map of JSON tag paths to their corresponding types

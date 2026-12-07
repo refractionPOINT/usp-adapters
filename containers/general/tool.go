@@ -547,43 +547,35 @@ func parseConfigsFromFile(filePath string) ([]*Configuration, error) {
 		printUsage()
 		return nil, errors.New(logError("io.ReadAll(): %v", err))
 	}
-	yamlDecoder := yaml.NewDecoder(bytes.NewBuffer(b))
-	jsonDecoder := json.NewDecoder(bytes.NewBuffer(b))
-	var jsonErr error
-	var yamlErr error
-
-	configsToRun := []*Configuration{}
-	for {
-		configs := &Configuration{}
-
-		if jsonErr = jsonDecoder.Decode(configs); jsonErr != nil {
-			if jsonErr == io.EOF {
-				jsonErr = nil
-			}
-			break
-		}
-		configsToRun = append(configsToRun, configs)
+	// A file is either JSON or YAML. JSON is also valid YAML, so decoding a
+	// JSON file with both decoders would return every config twice and start
+	// every adapter twice. Use the JSON result when the whole file is JSON,
+	// and YAML otherwise.
+	jsonConfigs, jsonErr := decodeConfigs(json.NewDecoder(bytes.NewBuffer(b)))
+	if jsonErr == nil && len(jsonConfigs) != 0 {
+		return jsonConfigs, nil
 	}
-
-	for {
-		configs := &Configuration{}
-
-		if yamlErr = yamlDecoder.Decode(configs); yamlErr != nil {
-			if yamlErr == io.EOF {
-				yamlErr = nil
-			}
-			break
-		}
-
-		configsToRun = append(configsToRun, configs)
-	}
-
-	if jsonErr != nil && yamlErr != nil {
+	yamlConfigs, yamlErr := decodeConfigs(yaml.NewDecoder(bytes.NewBuffer(b)))
+	if yamlErr != nil {
 		printUsage()
 		return nil, errors.New(logError("decoding error: json=%v yaml=%v", jsonErr, yamlErr))
 	}
+	return yamlConfigs, nil
+}
 
-	return configsToRun, nil
+// decodeConfigs decodes every document of a JSON or YAML stream.
+func decodeConfigs(d interface{ Decode(v interface{}) error }) ([]*Configuration, error) {
+	configs := []*Configuration{}
+	for {
+		c := &Configuration{}
+		if err := d.Decode(c); err != nil {
+			if err == io.EOF {
+				return configs, nil
+			}
+			return nil, err
+		}
+		configs = append(configs, c)
+	}
 }
 
 func parseConfigsFromParams(prefix string, params []string, configs *Configuration) error {

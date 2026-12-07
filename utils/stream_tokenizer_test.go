@@ -115,3 +115,34 @@ func TestStreamTokenizerBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestStreamTokenizerEverySplit feeds a stream cut at every possible pair of
+// positions and checks the records always come back exactly. A one-byte
+// segment before a token (a one-character line, or the last byte of a line
+// that arrives alone with its newline) used to be dropped.
+func TestStreamTokenizerEverySplit(t *testing.T) {
+	lines := []string{"<13>first line", "X", "404", "", "ab", "<13>last line"}
+	stream := strings.Join(lines, "\n") + "\n"
+	want := lines
+	for i := 0; i <= len(stream); i++ {
+		for j := i; j <= len(stream); j++ {
+			s := StreamTokenizer{Token: 0x0a}
+			var got []string
+			for _, part := range []string{stream[:i], stream[i:j], stream[j:]} {
+				if part == "" {
+					continue
+				}
+				elems, err := s.Add([]byte(part))
+				if err != nil {
+					t.Fatalf("Add(): %v", err)
+				}
+				for _, e := range elems {
+					got = append(got, string(e))
+				}
+			}
+			if strings.Join(got, "|") != strings.Join(want, "|") || len(got) != len(want) {
+				t.Fatalf("split at %d,%d: got %q, want %q", i, j, got, want)
+			}
+		}
+	}
+}
