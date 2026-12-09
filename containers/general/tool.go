@@ -40,6 +40,7 @@ import (
 	"github.com/refractionPOINT/usp-adapters/mimecast"
 	"github.com/refractionPOINT/usp-adapters/ms_graph"
 	"github.com/refractionPOINT/usp-adapters/o365"
+	"github.com/refractionPOINT/usp-adapters/obsidian"
 	"github.com/refractionPOINT/usp-adapters/okta"
 	"github.com/refractionPOINT/usp-adapters/pandadoc"
 	"github.com/refractionPOINT/usp-adapters/prisma_saas"
@@ -456,6 +457,11 @@ func runAdapter(ctx context.Context, method string, configs Configuration, showC
 		configs.PrismaSaaS.ClientOptions.Architecture = "usp_adapter"
 		configToShow = configs.PrismaSaaS
 		client, chRunning, err = usp_prisma_saas.NewPrismaSaaSAdapter(ctx, configs.PrismaSaaS)
+	} else if method == "obsidian" {
+		configs.Obsidian.ClientOptions = applyLogging(configs.Obsidian.ClientOptions)
+		configs.Obsidian.ClientOptions.Architecture = "usp_adapter"
+		configToShow = configs.Obsidian
+		client, chRunning, err = usp_obsidian.NewObsidianAdapter(ctx, configs.Obsidian)
 	} else {
 		return nil, nil, errors.New(logError("unknown adapter_type: %s", method))
 	}
