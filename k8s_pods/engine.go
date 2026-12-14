@@ -385,7 +385,6 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 				}
 				klp.options.DebugLog("k8s log removed: " + logPath)
 				curFile.StopAtEOF()
-				curFile.Cleanup()
 				curFile = nil
 				currentLog = ""
 				continue
@@ -408,11 +407,12 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			}
 
 			// If a tail is currently running, it likely means that
-			// the log is cycling.
+			// the log is cycling. A stopped tail releases its own watch;
+			// calling Cleanup as well can remove the watch of a later
+			// tail on the same path.
 			if curFile != nil {
 				klp.options.DebugLog("k8s log cycled: " + logPath)
 				curFile.StopAtEOF()
-				curFile.Cleanup()
 			}
 
 			newMtd := mtd
@@ -444,7 +444,6 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			klp.options.DebugLog("k8s container watcher stopping: " + mtd.FileName)
 			if curFile != nil {
 				curFile.StopAtEOF()
-				curFile.Cleanup()
 			}
 			return
 		}
