@@ -43,7 +43,8 @@ func TestFramerFramings(t *testing.T) {
 		{"mixed framings on one stream", octetFrame(sampleKV1) + sampleRFC3164 + "\n" + octetFrame(sampleKV2), []string{sampleKV1, sampleRFC3164, sampleKV2}},
 		{"text line starting with a number", "12 apples and 3 pears\n2026-12-14 09:00:00 job done\n", []string{"12 apples and 3 pears", "2026-12-14 09:00:00 job done"}},
 		{"zero-padded length is a line", "012 <13>abcdefgh\n", []string{"012 <13>abcdefgh"}},
-		{"too many digits is a line", "12345678901 <13>x\n", []string{"12345678901 <13>x"}},
+		{"too many digits is a line", "1234567890 <13>x\n", []string{"1234567890 <13>x"}},
+		{"length overflowing 32 bits is a line", "9999999999 <13>x\n", []string{"9999999999 <13>x"}},
 		{"empty and one-byte lines", "\nx\n\n", []string{"", "x", ""}},
 	}
 	for _, tc := range cases {
@@ -120,6 +121,27 @@ func TestFramerOversizedOctetCountedSkipped(t *testing.T) {
 		require.Len(t, drops, 1, "cut at %d", cut)
 		require.Contains(t, drops[0], "octet-counted message of 204 bytes")
 	}
+}
+
+// The largest accepted length is discarded as oversized, without overflow.
+func TestFramerLargestLengthDiscarded(t *testing.T) {
+	msgs, drops := frameAll(64, "999999999 <13>"+strings.Repeat("Z", 100))
+	require.Empty(t, msgs)
+	require.Len(t, drops, 1)
+	require.Contains(t, drops[0], "octet-counted message of 999999999 bytes")
+}
+
+// A long line fed one byte per read, then the next line: both ship whole.
+func TestFramerLongLineByteByByte(t *testing.T) {
+	long := "<13>" + strings.Repeat("L", 64*1024)
+	stream := long + "\n" + octetFrame(sampleKV1) + "short\n"
+	chunks := make([]string, len(stream))
+	for i := range stream {
+		chunks[i] = stream[i : i+1]
+	}
+	msgs, drops := frameAll(0, chunks...)
+	require.Equal(t, []string{long, sampleKV1, "short"}, msgs)
+	require.Empty(t, drops)
 }
 
 func TestFramerReportsOctetCounting(t *testing.T) {

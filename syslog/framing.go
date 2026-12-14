@@ -10,8 +10,8 @@ import (
 const defaultMaxMessageSize = 1024 * 1024
 
 // maxFrameLenDigits is the most digits accepted in an octet-counted frame's
-// length.
-const maxFrameLenDigits = 10
+// length: 9 digits always fit in an int, even on 32-bit platforms.
+const maxFrameLenDigits = 9
 
 // streamFramer splits a TCP syslog stream into messages. It accepts both
 // framings of RFC 6587, decided frame by frame as rsyslog does:
@@ -36,6 +36,9 @@ type streamFramer struct {
 	// up to its newline, is skipped too, so its tail does not ship as a
 	// message of its own.
 	skipLine bool
+	// scanned is how many bytes at the start of buf are known to hold no
+	// newline, so a long line is searched only once per byte.
+	scanned int
 	// sawOctetCounted is set once a frame was read as octet-counted.
 	sawOctetCounted bool
 }
@@ -95,16 +98,28 @@ func (f *streamFramer) feed(data []byte, emit func([]byte), drop func(string)) {
 			emit(trimLineEnd(frame[hdrLen : hdrLen+msgLen]))
 			off += hdrLen + msgLen
 		default:
-			i := bytes.IndexByte(frame, '\n')
+			from := 0
+			if off == 0 {
+				// A line still pending from the previous read: its start
+				// was already searched.
+				from = f.scanned
+			}
+			i := bytes.IndexByte(frame[from:], '\n')
 			if i < 0 {
 				if len(frame) > f.maxSize {
 					drop(fmt.Sprintf("discarded a message of more than %d bytes with no line terminator (max_message_size is %d bytes)", f.maxSize, f.maxSize))
 					f.skipLine = true
-					off = len(f.buf)
+					f.scanned = 0
+					f.compact(len(f.buf))
+					return
 				}
 				f.compact(off)
+				// The buffer now holds just this line, with no newline.
+				f.scanned = len(f.buf)
 				return
 			}
+			i += from
+			f.scanned = 0
 			if i > f.maxSize {
 				drop(fmt.Sprintf("discarded a message of %d bytes (max_message_size is %d bytes)", i, f.maxSize))
 			} else {
