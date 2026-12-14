@@ -4,9 +4,33 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+// Discard warnings on a connection: the first at once, then at most one per
+// interval carrying the count in between, and the remainder at close.
+func TestOversizeReporterRateLimits(t *testing.T) {
+	var warnings []string
+	r := &oversizeReporter{warn: func(m string) { warnings = append(warnings, m) }, every: time.Minute}
+	t0 := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+
+	r.report("first", t0)
+	for i := 1; i <= 5; i++ {
+		r.report("burst", t0.Add(time.Duration(i)*time.Second))
+	}
+	require.Equal(t, []string{"first"}, warnings)
+
+	r.report("later", t0.Add(time.Minute))
+	require.Equal(t, []string{"first", "later (and 5 other discards since the last report)"}, warnings)
+
+	r.report("again", t0.Add(time.Minute+time.Second))
+	r.flush()
+	require.Equal(t, "1 other discards since the last report (max_message_size)", warnings[2])
+	r.flush()
+	require.Len(t, warnings, 3, "flush with nothing pending is silent")
+}
 
 // Fake firewall-style records, as sent over TLS with octet counting.
 const (
@@ -37,7 +61,8 @@ func TestFramerFramings(t *testing.T) {
 	}{
 		{"lines", sampleRFC3164 + "\n" + sampleRFC5424 + "\n", []string{sampleRFC3164, sampleRFC5424}},
 		{"octet counted, no separator", octetFrame(sampleKV1) + octetFrame(sampleKV2), []string{sampleKV1, sampleKV2}},
-		{"octet counted, LF between frames", octetFrame(sampleKV1) + "\n" + octetFrame(sampleKV2) + "\n", []string{sampleKV1, "", sampleKV2, ""}},
+		{"octet counted, LF between frames", octetFrame(sampleKV1) + "\n" + octetFrame(sampleKV2) + "\n", []string{sampleKV1, sampleKV2}},
+		{"octet counted, CRLF between frames", octetFrame(sampleKV1) + "\r\n" + octetFrame(sampleKV2) + "\r\n", []string{sampleKV1, sampleKV2}},
 		{"octet counted, LF inside the count", octetFrame(sampleKV1+"\n") + octetFrame(sampleKV2+"\r\n"), []string{sampleKV1, sampleKV2}},
 		{"octet counted keeps embedded newlines", octetFrame(multiLine), []string{multiLine}},
 		{"mixed framings on one stream", octetFrame(sampleKV1) + sampleRFC3164 + "\n" + octetFrame(sampleKV2), []string{sampleKV1, sampleRFC3164, sampleKV2}},
@@ -45,7 +70,7 @@ func TestFramerFramings(t *testing.T) {
 		{"zero-padded length is a line", "012 <13>abcdefgh\n", []string{"012 <13>abcdefgh"}},
 		{"too many digits is a line", "1234567890 <13>x\n", []string{"1234567890 <13>x"}},
 		{"length overflowing 32 bits is a line", "9999999999 <13>x\n", []string{"9999999999 <13>x"}},
-		{"empty and one-byte lines", "\nx\n\n", []string{"", "x", ""}},
+		{"empty and one-byte lines", "\nx\n\r\n\n", []string{"x"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,7 +87,7 @@ func TestFramerEverySplit(t *testing.T) {
 	short1 := "<13>a"
 	short2 := "<14>bc\nd"
 	stream := octetFrame(short1) + "x y\n" + octetFrame(short2) + "\n7 apples\n" + octetFrame(sampleKV2)
-	want := []string{short1, "x y", short2, "", "7 apples", sampleKV2}
+	want := []string{short1, "x y", short2, "7 apples", sampleKV2}
 
 	msgs, _ := frameAll(0, stream)
 	require.Equal(t, want, msgs)
@@ -123,12 +148,35 @@ func TestFramerOversizedOctetCountedSkipped(t *testing.T) {
 	}
 }
 
-// The largest accepted length is discarded as oversized, without overflow.
-func TestFramerLargestLengthDiscarded(t *testing.T) {
-	msgs, drops := frameAll(64, "999999999 <13>"+strings.Repeat("Z", 100))
+// A length far beyond max_message_size is taken for a text line, not a frame
+// whose skipping would discard that much of the stream.
+func TestFramerImplausibleLengthIsALine(t *testing.T) {
+	msgs, drops := frameAll(64, "999999999 <b>bold</b> claim\n", "5000 <13>x\n"+octetFrame("<13>ok"))
+	require.Equal(t, []string{"999999999 <b>bold</b> claim", "5000 <13>x", "<13>ok"}, msgs)
+	require.Empty(t, drops)
+}
+
+// Only frames that start with '<' are octet-counted, even on a connection
+// that already used octet counting: a text line there still ships as a line.
+func TestFramerLineAfterOctetCounted(t *testing.T) {
+	msgs, drops := frameAll(0, octetFrame(sampleKV1)+"7 apples\n"+octetFrame(sampleKV2))
+	require.Equal(t, []string{sampleKV1, "7 apples", sampleKV2}, msgs)
+	require.Empty(t, drops)
+}
+
+// A stream that never sends a newline keeps being reported while it is
+// discarded, not just once.
+func TestFramerUnterminatedStreamKeepsReporting(t *testing.T) {
+	const max = 64
+	chunks := make([]string, 20)
+	for i := range chunks {
+		chunks[i] = strings.Repeat("Q", 40)
+	}
+	msgs, drops := frameAll(max, chunks...)
 	require.Empty(t, msgs)
-	require.Len(t, drops, 1)
-	require.Contains(t, drops[0], "octet-counted message of 999999999 bytes")
+	require.Greater(t, len(drops), 2, "discarding must keep being reported")
+	require.LessOrEqual(t, len(drops), 20*40/max+1, "at most one report per max_message_size discarded")
+	require.Contains(t, drops[1], "still discarding")
 }
 
 // A long line fed one byte per read, then the next line: both ship whole.

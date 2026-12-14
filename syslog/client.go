@@ -294,9 +294,14 @@ func (a *SyslogAdapter) handleConnection(conn net.Conn) {
 	sender := senderAddr(conn.RemoteAddr())
 	framer := newStreamFramer(a.maxMessageSize())
 	emit := func(msg []byte) { a.handleLine(msg, sender) }
-	drop := func(why string) {
-		a.conf.ClientOptions.OnWarning(fmt.Sprintf("connection from %s: %s", conn.RemoteAddr(), why))
+	drops := &oversizeReporter{
+		warn: func(msg string) {
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("connection from %s: %s", conn.RemoteAddr(), msg))
+		},
+		every: oversizeReportInterval,
 	}
+	defer drops.flush()
+	drop := func(why string) { drops.report(why, time.Now()) }
 	reportedFraming := false
 
 	readBuffer := make([]byte, readBufferSize)
