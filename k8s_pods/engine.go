@@ -8,9 +8,9 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/refractionPOINT/go-uspclient"
 
@@ -24,8 +24,16 @@ var k8sPodPattern = regexp.MustCompile(".+/(.+)_(.+)_(.+)")
 // copies get a timestamp suffix and may be compressed.
 var containerLogPattern = regexp.MustCompile(`^[0-9]+\.log$`)
 
-func isContainerLog(name string) bool {
-	return containerLogPattern.MatchString(name)
+// restartNumber returns N for a container log named N.log.
+func restartNumber(name string) (int, bool) {
+	if !containerLogPattern.MatchString(name) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(name, ".log"))
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 type K8sLogProcessor struct {
@@ -286,6 +294,12 @@ func (klp *K8sLogProcessor) watchPod(mtd k8sFileMtd) {
 				continue
 			}
 
+			// Containers are directories; anything else in the pod
+			// directory (or an entry already gone) has no logs to tail.
+			if fi, err := os.Stat(containerPath); err != nil || !fi.IsDir() {
+				continue
+			}
+
 			nameComponents := strings.Split(event.Name, "/")
 			newMtd := mtd
 			newMtd.FileName = containerPath
@@ -326,23 +340,21 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 
 	var curFile *tail.Tail
 	currentLog := ""
+	// Restart number of currentLog; -1 when no log is tailed.
+	currentNum := -1
 
-	// If logs are already present, start tailing the latest.
+	// If logs are already present, start tailing the latest: the one of
+	// the latest container restart.
 	if files, err := os.ReadDir(mtd.FileName); err == nil {
 		latestLog := ""
-		latestMod := time.Time{}
+		latestNum := -1
 		for _, file := range files {
-			if file.IsDir() || !isContainerLog(file.Name()) {
+			if file.IsDir() {
 				continue
 			}
-			info, err := file.Info()
-			if err != nil {
-				continue
-			}
-			mod := info.ModTime()
-			if mod.After(latestMod) {
+			if n, ok := restartNumber(file.Name()); ok && n > latestNum {
 				latestLog = file.Name()
-				latestMod = mod
+				latestNum = n
 			}
 		}
 		if latestLog != "" {
@@ -363,6 +375,7 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 				klp.wg.Add(1)
 				go klp.processFile(newMtd, curFile)
 				currentLog = logPath
+				currentNum = latestNum
 			}
 		}
 	}
@@ -376,19 +389,11 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			}
 			logPath := event.Name
 
-			if event.Op == fsnotify.Remove {
-				// Only the log being tailed matters. The kubelet deletes
-				// older logs (previous restarts, rotated files) while the
-				// current one keeps growing; those must not stop its tail.
-				if logPath != currentLog || curFile == nil {
-					continue
-				}
-				klp.options.DebugLog("k8s log removed: " + logPath)
-				curFile.StopAtEOF()
-				curFile = nil
-				currentLog = ""
-				continue
-			}
+			// Removals need nothing here. The kubelet deletes older logs
+			// (previous restarts, rotated copies) while the current one
+			// keeps growing. The current log's tail follows its own file
+			// being deleted and created again, and stops when a later
+			// restart's log appears or the container goes away.
 			if event.Op != fsnotify.Create {
 				continue
 			}
@@ -396,13 +401,22 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			// Rotation renames N.log to N.log.<timestamp> (later gzipped)
 			// and recreates N.log, which the running tail reopens by
 			// itself. The rotated copies hold lines already shipped.
-			if !isContainerLog(path.Base(logPath)) {
+			num, ok := restartNumber(path.Base(logPath))
+			if !ok {
 				continue
 			}
 
 			// If this is already the log we're tracking, it's likely
 			// a race condition with init.
 			if logPath == currentLog {
+				continue
+			}
+
+			// Only a later restart replaces the current log. A Create
+			// for an older one can arrive late (the container restarted
+			// while this watcher was starting); switching to it would
+			// stop reading the log that is being written.
+			if curFile != nil && num <= currentNum {
 				continue
 			}
 
@@ -428,10 +442,12 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 				klp.options.OnError(fmt.Errorf("error tailing log %s: %v", logPath, err))
 				curFile = nil
 				currentLog = ""
+				currentNum = -1
 				continue
 			}
 
 			currentLog = logPath
+			currentNum = num
 			klp.wg.Add(1)
 			go klp.processFile(newMtd, curFile)
 		case err, ok := <-w.Errors:

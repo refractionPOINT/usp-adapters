@@ -32,10 +32,9 @@ const (
 // for the engine to catch up before taking its next step, instead of sleeping
 // for a fixed time and hoping the watchers were fast enough.
 type lineCollector struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	lines  map[string][]string
-	closed bool
+	mu    sync.Mutex
+	cond  *sync.Cond
+	lines map[string][]string
 }
 
 func collectorKey(podDir, container string) string {
@@ -50,13 +49,6 @@ func (c *lineCollector) add(l K8sLogLine) {
 	c.cond.Broadcast()
 }
 
-func (c *lineCollector) stopWaiting() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closed = true
-	c.cond.Broadcast()
-}
-
 func (c *lineCollector) get(podDir, container string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -66,13 +58,21 @@ func (c *lineCollector) get(podDir, container string) []string {
 // waitFor blocks until at least n lines were delivered for the container.
 func (c *lineCollector) waitFor(t *testing.T, podDir, container string, n int) {
 	t.Helper()
-	timer := time.AfterFunc(deliveryTimeout, c.stopWaiting)
+	// The deadline belongs to this call only, so a timer firing late cannot
+	// cut short a later wait.
+	expired := false
+	timer := time.AfterFunc(deliveryTimeout, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		expired = true
+		c.cond.Broadcast()
+	})
 	defer timer.Stop()
 
 	k := collectorKey(podDir, container)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for len(c.lines[k]) < n && !c.closed {
+	for len(c.lines[k]) < n && !expired {
 		c.cond.Wait()
 	}
 	if got := len(c.lines[k]); got < n {
@@ -256,4 +256,63 @@ func TestPodCreatedDuringStartupIsWatchedOnce(t *testing.T) {
 			return
 		}
 	}
+}
+
+// The current log removed and created again (same name) is read again.
+func TestCurrentLogRecreated(t *testing.T) {
+	root := t.TempDir()
+	c, closeEngine := startEngine(t, root, runtimeOptions{})
+
+	writeLog(t, root, pod1, pod1container1, "0.log", "a1\n")
+	c.waitFor(t, pod1, pod1container1, 1)
+	if err := os.Remove(path.Join(root, pod1, pod1container1, "0.log")); err != nil {
+		t.Fatal(err)
+	}
+	writeLog(t, root, pod1, pod1container1, "0.log", "a2\n")
+	c.waitFor(t, pod1, pod1container1, 2)
+
+	closeEngine()
+	requireLines(t, c, pod1, pod1container1, "a1", "a2")
+}
+
+// Entries in a pod directory that are not containers come and go without
+// disturbing the containers.
+func TestNonContainerEntryInPod(t *testing.T) {
+	root := t.TempDir()
+	c, closeEngine := startEngine(t, root, runtimeOptions{})
+
+	writeLog(t, root, pod1, pod1container1, "0.log", "a1\n")
+	c.waitFor(t, pod1, pod1container1, 1)
+	stray := path.Join(root, pod1, "stray")
+	if err := os.WriteFile(stray, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(stray); err != nil {
+		t.Fatal(err)
+	}
+	appendLog(t, root, pod1, pod1container1, "0.log", "a2\n")
+	c.waitFor(t, pod1, pod1container1, 2)
+
+	closeEngine()
+	requireLines(t, c, pod1, pod1container1, "a1", "a2")
+}
+
+// At startup the log of the latest restart is tailed, even when an older
+// log was modified more recently.
+func TestStartupTailsLatestRestart(t *testing.T) {
+	root := t.TempDir()
+	writeLog(t, root, pod1, pod1container1, "1.log", "b1\n")
+	writeLog(t, root, pod1, pod1container1, "0.log", "a1\n")
+	older := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path.Join(root, pod1, pod1container1, "1.log"), older, older); err != nil {
+		t.Fatal(err)
+	}
+	c, closeEngine := startEngine(t, root, runtimeOptions{})
+
+	c.waitFor(t, pod1, pod1container1, 1)
+	appendLog(t, root, pod1, pod1container1, "1.log", "b2\n")
+	c.waitFor(t, pod1, pod1container1, 2)
+
+	closeEngine()
+	requireLines(t, c, pod1, pod1container1, "b1", "b2")
 }
