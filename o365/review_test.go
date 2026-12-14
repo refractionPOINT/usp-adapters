@@ -308,6 +308,7 @@ func TestLeftBlobTrackingCleanupAndCapacity(t *testing.T) {
 	a.expireLeftBlobs(fs, now.Add(2*time.Hour))
 	assert.Empty(t, fs.leftBlobs, "expired entries must be removed even if they are no longer listed")
 	assert.Len(t, cb.errors(), 1, "overdue entries must be reported before expiry, with one aggregate error")
+	cb.requireAdvisory(t)
 
 	// Use real timestamps again for capacity and its reporting interval.
 	fs = &failureState{}
@@ -319,6 +320,7 @@ func TestLeftBlobTrackingCleanupAndCapacity(t *testing.T) {
 	}
 	assert.Len(t, fs.leftBlobs, maxLeftBlobs, "failure bookkeeping must have a hard memory bound")
 	assert.Len(t, cb.errors(), 1, "capacity exhaustion must be visible without flooding")
+	cb.requireAdvisory(t)
 	assert.Contains(t, fs.leftBlobs, "left-0", "new failures must not evict an older blob before escalation")
 }
 
