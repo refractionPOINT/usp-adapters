@@ -20,6 +20,14 @@ import (
 
 var k8sPodPattern = regexp.MustCompile(".+/(.+)_(.+)_(.+)")
 
+// The kubelet writes a container's output to <restart count>.log; rotated
+// copies get a timestamp suffix and may be compressed.
+var containerLogPattern = regexp.MustCompile(`^[0-9]+\.log$`)
+
+func isContainerLog(name string) bool {
+	return containerLogPattern.MatchString(name)
+}
+
 type K8sLogProcessor struct {
 	options   uspclient.ClientOptions
 	root      string
@@ -94,8 +102,13 @@ func (klp *K8sLogProcessor) watchForPods() {
 	defer klp.wg.Done()
 	defer klp.options.DebugLog("k8s root watcher stopped")
 
-	// Initialize all containers already present.
-	running := map[string]chan struct{}{}
+	// Pods that already have a watcher. The root watch is added before this
+	// scan, so a pod created during startup is both listed here and reported
+	// by a Create event; without this set it would get two watchers and every
+	// line would be shipped twice.
+	running := map[string]struct{}{}
+
+	// Initialize all pods already present.
 	if files, err := os.ReadDir(klp.root); err == nil {
 		for _, file := range files {
 			if !file.IsDir() {
@@ -131,6 +144,7 @@ func (klp *K8sLogProcessor) watchForPods() {
 				continue
 			}
 
+			running[podPath] = struct{}{}
 			klp.wg.Add(1)
 			go klp.watchPod(mtd)
 		}
@@ -141,6 +155,11 @@ func (klp *K8sLogProcessor) watchForPods() {
 		case event, ok := <-klp.rootWatcher.Events:
 			if !ok {
 				return
+			}
+			if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				// The pod's own watcher stops when its directory goes away.
+				delete(running, event.Name)
+				continue
 			}
 			if event.Op != fsnotify.Create {
 				continue
@@ -174,13 +193,14 @@ func (klp *K8sLogProcessor) watchForPods() {
 				continue
 			}
 
+			running[event.Name] = struct{}{}
 			klp.wg.Add(1)
 			go klp.watchPod(mtd)
 		case err, ok := <-klp.rootWatcher.Errors:
-			klp.options.DebugLog("k8s root watcher error: " + err.Error())
 			if !ok {
 				return
 			}
+			klp.options.DebugLog("k8s root watcher error: " + err.Error())
 			klp.options.OnError(fmt.Errorf("error watching root %s: %v", klp.root, err))
 		case <-klp.chStop:
 			klp.options.DebugLog("k8s root watcher stopping")
@@ -248,9 +268,13 @@ func (klp *K8sLogProcessor) watchPod(mtd k8sFileMtd) {
 					klp.options.DebugLog("k8s pod watcher stopping")
 					return
 				}
-				klp.options.DebugLog("k8s container removed: " + containerPath)
-				close(running[containerPath])
-				delete(running, containerPath)
+				// Only containers we watch have a stop channel; anything
+				// else in the pod directory has nothing to stop.
+				if ch, ok := running[containerPath]; ok {
+					klp.options.DebugLog("k8s container removed: " + containerPath)
+					close(ch)
+					delete(running, containerPath)
+				}
 				continue
 			}
 			if event.Op != fsnotify.Create {
@@ -308,7 +332,7 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 		latestLog := ""
 		latestMod := time.Time{}
 		for _, file := range files {
-			if file.IsDir() {
+			if file.IsDir() || !isContainerLog(file.Name()) {
 				continue
 			}
 			info, err := file.Info()
@@ -353,12 +377,27 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			logPath := event.Name
 
 			if event.Op == fsnotify.Remove {
+				// Only the log being tailed matters. The kubelet deletes
+				// older logs (previous restarts, rotated files) while the
+				// current one keeps growing; those must not stop its tail.
+				if logPath != currentLog || curFile == nil {
+					continue
+				}
 				klp.options.DebugLog("k8s log removed: " + logPath)
 				curFile.StopAtEOF()
 				curFile.Cleanup()
+				curFile = nil
+				currentLog = ""
 				continue
 			}
 			if event.Op != fsnotify.Create {
+				continue
+			}
+
+			// Rotation renames N.log to N.log.<timestamp> (later gzipped)
+			// and recreates N.log, which the running tail reopens by
+			// itself. The rotated copies hold lines already shipped.
+			if !isContainerLog(path.Base(logPath)) {
 				continue
 			}
 
@@ -387,9 +426,12 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			})
 			if err != nil {
 				klp.options.OnError(fmt.Errorf("error tailing log %s: %v", logPath, err))
+				curFile = nil
+				currentLog = ""
 				continue
 			}
 
+			currentLog = logPath
 			klp.wg.Add(1)
 			go klp.processFile(newMtd, curFile)
 		case err, ok := <-w.Errors:
@@ -400,8 +442,10 @@ func (klp *K8sLogProcessor) watchContainer(mtd k8sFileMtd, chStop chan struct{})
 			klp.options.OnError(fmt.Errorf("error from container watch %s: %v", mtd.FileName, err))
 		case <-chStop:
 			klp.options.DebugLog("k8s container watcher stopping: " + mtd.FileName)
-			curFile.StopAtEOF()
-			curFile.Cleanup()
+			if curFile != nil {
+				curFile.StopAtEOF()
+				curFile.Cleanup()
+			}
 			return
 		}
 	}
