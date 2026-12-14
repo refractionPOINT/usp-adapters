@@ -158,7 +158,7 @@ require (
 	www.velocidex.com/golang/go-pe v0.1.1-0.20250101153735-7a925ba8334b // indirect
 )
 
-replace github.com/nxadm/tail => github.com/refractionPOINT/tail v0.0.0-20261214180141-4dea942f33f0
+replace github.com/nxadm/tail => github.com/refractionPOINT/tail v0.0.0-20261214181350-0216fdb41fe8
 
 // Admission can stall after a partial ACK followed by a FLOW resize.
 retract v1.32.46

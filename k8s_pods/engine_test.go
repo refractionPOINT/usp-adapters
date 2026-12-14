@@ -290,11 +290,16 @@ func TestNonContainerEntryInPod(t *testing.T) {
 	if err := os.Remove(stray); err != nil {
 		t.Fatal(err)
 	}
+	// One pod's events are handled in order: once a container created after
+	// the stray entry delivers a line, the stray Create and Remove were seen.
+	writeLog(t, root, pod1, pod1container2, "0.log", "c1\n")
+	c.waitFor(t, pod1, pod1container2, 1)
 	appendLog(t, root, pod1, pod1container1, "0.log", "a2\n")
 	c.waitFor(t, pod1, pod1container1, 2)
 
 	closeEngine()
 	requireLines(t, c, pod1, pod1container1, "a1", "a2")
+	requireLines(t, c, pod1, pod1container2, "c1")
 }
 
 // At startup the log of the latest restart is tailed, even when an older
