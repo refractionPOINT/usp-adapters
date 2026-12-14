@@ -639,7 +639,9 @@ func (a *Office365Adapter) reportLeftBlobs(fs *failureState, now time.Time, mess
 		return
 	}
 	fs.lastBlobError = now
-	a.conf.ClientOptions.OnError(fmt.Errorf("office365 content api: %s", message))
+	// Advisory: the adapter keeps running and retrying the blobs it tracks.
+	// A host that restarted it in response would lose that tracking.
+	a.conf.ClientOptions.OnError(utils.PersistentVendorFailure(fmt.Errorf("office365 content api: %s", message)))
 }
 
 // shipContent ships every event of a content blob. There is apparently no
@@ -1273,9 +1275,9 @@ func (f *failureState) reset() { f.since = time.Time{} }
 // spent giveUpAfter on requests and waits (the last error is returned). Transient
 // failures are retried with exponential backoff and jitter, honouring
 // Retry-After. They are reported with OnWarning until the loop has been
-// failing for failureEscalation, then with OnError: OnError stops a hosted
-// adapter, so raising it on the first 429 would restart a healthy adapter,
-// while an outage that lasts must still be reported.
+// failing for failureEscalation, then with an advisory OnError
+// (utils.PersistentVendorFailure): an outage that lasts must be reported, and
+// the host must not restart an adapter that is still retrying.
 func (a *Office365Adapter) getWithRetry(url string, what string, fs *failureState, giveUpAfter time.Duration) ([]byte, http.Header, error) {
 	ctx := a.stopCtx
 	var deadline time.Time
@@ -1308,7 +1310,8 @@ func (a *Office365Adapter) getWithRetry(url string, what string, fs *failureStat
 		lastErr = err
 		escalated := false
 		if d := fs.failingFor(now); d >= a.conf.failureEscalation {
-			a.conf.ClientOptions.OnError(fmt.Errorf("office365 %s failing for %s: %v", what, d.Round(time.Second), err))
+			// Advisory: this loop keeps retrying after the report.
+			a.conf.ClientOptions.OnError(utils.PersistentVendorFailure(fmt.Errorf("office365 %s failing for %s: %v", what, d.Round(time.Second), err)))
 			// Start a new period so a host that keeps the adapter running
 			// after OnError isn't flooded with errors.
 			fs.restart(now)

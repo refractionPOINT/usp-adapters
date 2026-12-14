@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -66,6 +67,9 @@ type SyslogConfig struct {
 	SslKeyPath        string                  `json:"ssl_key" yaml:"ssl_key"`
 	MutualTlsCertPath string                  `json:"mutual_tls_cert,omitempty" yaml:"mutual_tls_cert,omitempty"`
 	WriteTimeoutSec   uint64                  `json:"write_timeout_sec,omitempty" yaml:"write_timeout_sec,omitempty"`
+	// MaxMessageSize bounds one TCP syslog message in bytes (default 1 MiB).
+	// A larger message is discarded with a warning.
+	MaxMessageSize uint64 `json:"max_message_size,omitempty" yaml:"max_message_size,omitempty"`
 
 	// Filtering, applied before anything is sent to LimaCharlie, to reduce
 	// ingestion. Not a security boundary: UDP source addresses can be
@@ -288,10 +292,17 @@ func (a *SyslogAdapter) handleConnection(conn net.Conn) {
 	}
 
 	sender := senderAddr(conn.RemoteAddr())
-	st := utils.StreamTokenizer{
-		ExpectedSize: readBufferSize * 2,
-		Token:        0x0a,
+	framer := newStreamFramer(a.maxMessageSize())
+	emit := func(msg []byte) { a.handleLine(msg, sender) }
+	drops := &oversizeReporter{
+		warn: func(msg string) {
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("connection from %s: %s", conn.RemoteAddr(), msg))
+		},
+		every: oversizeReportInterval,
 	}
+	defer drops.flush()
+	drop := func(why string) { drops.report(why, time.Now()) }
+	reportedFraming := false
 
 	readBuffer := make([]byte, readBufferSize)
 	for atomic.LoadUint32(&a.isRunning) == 1 {
@@ -303,12 +314,10 @@ func (a *SyslogAdapter) handleConnection(conn net.Conn) {
 			return
 		}
 
-		chunks, err := st.Add(readBuffer[:sizeRead])
-		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("tokenizer: %v", err))
-		}
-		for _, chunk := range chunks {
-			a.handleLine(chunk, sender)
+		framer.feed(readBuffer[:sizeRead], emit, drop)
+		if framer.sawOctetCounted && !reportedFraming {
+			reportedFraming = true
+			a.conf.ClientOptions.DebugLog(fmt.Sprintf("connection from %+v uses octet-counted framing (RFC 6587)", conn.RemoteAddr()))
 		}
 	}
 }
@@ -365,6 +374,17 @@ func (a *SyslogAdapter) logDropReport() {
 	if msg := a.drops.takeReport(time.Now()); msg != "" && a.conf.ClientOptions.OnWarning != nil {
 		a.conf.ClientOptions.OnWarning(msg)
 	}
+}
+
+// maxMessageSize is the configured max_message_size, or the default.
+func (a *SyslogAdapter) maxMessageSize() int {
+	switch {
+	case a.conf.MaxMessageSize == 0:
+		return defaultMaxMessageSize
+	case a.conf.MaxMessageSize > math.MaxInt32:
+		return math.MaxInt32
+	}
+	return int(a.conf.MaxMessageSize)
 }
 
 func (a *SyslogAdapter) handleLine(line []byte, sender netip.Addr) {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/refractionPOINT/go-uspclient"
 	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/utils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -157,9 +158,10 @@ func addBlobs(t *testing.T, m *faultMock, ct string, n int) map[string]string {
 
 // callbacks records OnError and OnWarning calls.
 type callbacks struct {
-	mu    sync.Mutex
-	errs  []time.Time
-	warns int
+	mu     sync.Mutex
+	errs   []time.Time
+	errVal []error
+	warns  int
 }
 
 func (c *callbacks) install(t *testing.T, conf *Office365Config) {
@@ -168,6 +170,7 @@ func (c *callbacks) install(t *testing.T, conf *Office365Config) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.errs = append(c.errs, time.Now())
+		c.errVal = append(c.errVal, err)
 	}
 	conf.ClientOptions.OnWarning = func(msg string) {
 		t.Logf("WRN: %.200s", msg)
@@ -181,6 +184,24 @@ func (c *callbacks) errors() []time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]time.Time(nil), c.errs...)
+}
+
+// errorValues returns the errors passed to OnError, in order.
+func (c *callbacks) errorValues() []error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]error(nil), c.errVal...)
+}
+
+// requireAdvisory asserts every OnError so far was an advisory report: the
+// adapter is still running and retrying, so a host must not restart it.
+func (c *callbacks) requireAdvisory(t *testing.T) {
+	t.Helper()
+	errs := c.errorValues()
+	require.NotEmpty(t, errs)
+	for _, err := range errs {
+		require.ErrorIs(t, err, utils.ErrPersistentVendorFailure, "OnError %q must be advisory", err)
+	}
 }
 
 func (c *callbacks) warnings() int {
@@ -560,6 +581,7 @@ func TestSustainedFailureEscalates(t *testing.T) {
 	n := len(cb.errors())
 	assert.GreaterOrEqual(t, n, 2, "a failure that lasts must be reported again")
 	assert.LessOrEqual(t, n, 4, "OnError must not be raised on every retry")
+	cb.requireAdvisory(t)
 
 	mu.Lock()
 	failing = false
@@ -779,6 +801,7 @@ func TestContentOutageEscalates(t *testing.T) {
 		5*time.Second, 10*time.Millisecond, "a content outage must be reported with OnError")
 	assert.GreaterOrEqual(t, cb.errors()[0].Sub(m.hitTimes("blob-1")[0]), 400*time.Millisecond, "OnError came before the escalation time")
 	assert.GreaterOrEqual(t, m.hit("list"), 2, "the listing kept working across polls")
+	cb.requireAdvisory(t)
 }
 
 // A content blob whose body isn't valid JSON (a truncated response) isn't

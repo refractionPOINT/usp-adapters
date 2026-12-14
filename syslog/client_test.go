@@ -796,3 +796,66 @@ func TestTLSHealthCheckNotReported(t *testing.T) {
 	require.Never(t, func() bool { return len(rec.snapshot()) > 1 }, 200*time.Millisecond, eventuallyTick,
 		"health checks must not be reported: %v", rec.snapshot())
 }
+
+// TestTLSOctetCountedFraming is a TLS sender using RFC 5425 octet-counted
+// framing, with no newline between messages (as firewalls do in reliable TLS
+// mode): every message ships, including one split across writes.
+func TestTLSOctetCountedFraming(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	server := newTestCert(t, "host1.example.com", false, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, nil)
+	certPath := writeTempFile(t, dir, "server.crt", server.certPEM)
+	keyPath := writeTempFile(t, dir, "server.key", server.keyPEM)
+
+	sink := &captureSink{}
+	_, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
+		c.SslCertPath = certPath
+		c.SslKeyPath = keyPath
+	})
+
+	roots := x509.NewCertPool()
+	require.True(t, roots.AppendCertsFromPEM(server.certPEM))
+	conn, err := tls.Dial("tcp", addr, &tls.Config{RootCAs: roots, ServerName: "host1.example.com"})
+	require.NoError(t, err)
+	defer conn.Close()
+
+	second := octetFrame(sampleKV2)
+	_, err = conn.Write([]byte(octetFrame(sampleKV1) + second[:20]))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sink.count() == 1 }, eventuallyTimeout, eventuallyTick)
+	_, err = conn.Write([]byte(second[20:] + octetFrame(sampleRFC5424)))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sink.count() == 3 }, eventuallyTimeout, eventuallyTick)
+	require.Equal(t, []string{sampleKV1, sampleKV2, sampleRFC5424}, sink.textPayloads())
+}
+
+// TestTCPOversizedMessageWarns checks max_message_size: a line with no
+// terminator that outgrows it is discarded with a warning instead of being
+// buffered forever, and the connection keeps working.
+func TestTCPOversizedMessageWarns(t *testing.T) {
+	t.Parallel()
+	sink := &captureSink{}
+	var mu sync.Mutex
+	var warnings []string
+	_, _, addr := startSyslogAdapter(t, sink, func(c *SyslogConfig) {
+		c.MaxMessageSize = 1024
+		c.ClientOptions.OnWarning = func(msg string) {
+			mu.Lock()
+			defer mu.Unlock()
+			warnings = append(warnings, msg)
+		}
+	})
+
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = conn.Write([]byte(strings.Repeat("A", 4096) + "\n" + sampleRFC3164 + "\n"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sink.count() == 1 }, eventuallyTimeout, eventuallyTick)
+	require.Equal(t, []string{sampleRFC3164}, sink.textPayloads())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], "max_message_size is 1024 bytes")
+}
