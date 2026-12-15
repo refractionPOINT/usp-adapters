@@ -249,6 +249,18 @@ be added purely through configuration. See [threatlocker/README.md](./threatlock
 ./general threatlocker client_options.identity.installation_key=e9a3bcdf-efa2-47ae-b6df-579a02f3a54d client_options.identity.oid=8cbe27f4-bfa1-4afb-ba19-138cd51389cd client_options.platform=json client_options.sensor_seed_key=threatlocker api_key=$THREATLOCKER_API_TOKEN instance=g
 ```
 
+### Obsidian Security
+
+Pulls activity events from Obsidian Security's GraphQL API (`getEvents`).
+Obsidian normalizes activity from every SaaS service connected to it into a
+common event model, so one adapter covers all of them. Polls on processing time
+with cursor pagination and drains backlogs larger than Obsidian's 1000-result
+export limit. See [obsidian/README.md](./obsidian/README.md).
+
+```
+./general obsidian client_options.identity.installation_key=e9a3bcdf-efa2-47ae-b6df-579a02f3a54d client_options.identity.oid=8cbe27f4-bfa1-4afb-ba19-138cd51389cd client_options.platform=json client_options.sensor_seed_key=obsidian token=$OBSIDIAN_API_TOKEN
+```
+
 ### Palo Alto SaaS Security (Prisma SaaS)
 
 Pulls activity monitoring, incident, remediation, policy violation and admin

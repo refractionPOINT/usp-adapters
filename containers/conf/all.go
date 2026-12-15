@@ -26,6 +26,7 @@ import (
 	"github.com/refractionPOINT/usp-adapters/mimecast"
 	"github.com/refractionPOINT/usp-adapters/ms_graph"
 	"github.com/refractionPOINT/usp-adapters/o365"
+	"github.com/refractionPOINT/usp-adapters/obsidian"
 	"github.com/refractionPOINT/usp-adapters/okta"
 	"github.com/refractionPOINT/usp-adapters/pandadoc"
 	"github.com/refractionPOINT/usp-adapters/prisma_saas"
@@ -97,4 +98,5 @@ type GeneralConfigs struct {
 	PrismaSaaS        usp_prisma_saas.PrismaSaaSConfig                `json:"prisma_saas" yaml:"prisma_saas"`
 	TrendMicro        usp_trendmicro.TrendMicroConfig                 `json:"trendmicro" yaml:"trendmicro"`
 	Wiz               usp_wiz.WizConfig                               `json:"wiz" yaml:"wiz"`
+	Obsidian          usp_obsidian.ObsidianConfig                     `json:"obsidian" yaml:"obsidian"`
 }
