@@ -137,6 +137,7 @@ func printStruct(prefix string, s interface{}, isTop bool) {
 
 func printUsage() {
 	logError("Usage: ./adapter adapter_type [config_file.yaml | <param>...]")
+	logError("       ./adapter --version")
 	logError("Available configs:\n")
 	printStruct("", Configuration{}, true)
 }
@@ -147,7 +148,14 @@ func printConfig(method string, c interface{}) {
 }
 
 func main() {
-	log("starting")
+	// Before anything else: the version is the only thing to print, and
+	// asking for it is not running the adapter.
+	if isVersionRequest(os.Args[1:]) {
+		log("%s", buildVersion())
+		return
+	}
+
+	log("starting %s", buildVersion())
 
 	// Installing or removing the service is not running the adapter.
 	if len(os.Args) < 2 || !(strings.HasPrefix(os.Args[1], "-install") || strings.HasPrefix(os.Args[1], "-remove")) {

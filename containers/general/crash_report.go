@@ -42,10 +42,6 @@ const (
 	crashOutputMarker = "--- crash output ---\n"
 )
 
-// adapterVersion is the release this binary was built for, set at build time
-// with -ldflags "-X main.adapterVersion=...". Empty in a development build.
-var adapterVersion = ""
-
 // pendingCrashReport is the report of a previous crash of this adapter, if
 // any, shared by every USP client this process creates. Nil when there is
 // none or crash reporting is off.
@@ -129,11 +125,8 @@ func crashReportID(args []string) string {
 // crashReportHeader is what identifies the build in a report, so that its
 // file:line references can be read against the right source.
 func crashReportHeader(adapterType string, now time.Time) string {
-	version, revision := adapterVersion, ""
+	revision := ""
 	if info, ok := debug.ReadBuildInfo(); ok {
-		if version == "" {
-			version = info.Main.Version
-		}
 		for _, s := range info.Settings {
 			switch s.Key {
 			case "vcs.revision":
@@ -147,7 +140,7 @@ func crashReportHeader(adapterType string, now time.Time) string {
 	}
 	b := strings.Builder{}
 	b.WriteString("usp-adapter crash report\n")
-	fmt.Fprintf(&b, "version: %s\n", version)
+	fmt.Fprintf(&b, "version: %s\n", buildVersion())
 	if revision != "" {
 		fmt.Fprintf(&b, "revision: %s\n", revision)
 	}

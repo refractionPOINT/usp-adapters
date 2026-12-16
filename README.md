@@ -11,6 +11,8 @@ The adapter can be used to access many different sources and many different even
 Depending on the Adapter Type specified, configurations that can be specified will change. Running the adapter with no command line arguments will list
 all available Adapter Types and their configurations.
 
+Running it with `--version` (or `-V`) prints its version and exits. The version is also in the first line the adapter logs when it starts.
+
 Configurations can be provided to the adapter in one of three ways:
 
 1. By specifying a configuration file.
