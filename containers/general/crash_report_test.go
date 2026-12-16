@@ -18,7 +18,13 @@ const crashHelperDirEnv = "USP_TEST_CRASH_HELPER_DIR"
 // TestMain lets the test binary stand in for an adapter that crashes: run
 // with crashHelperDirEnv set, it sets up crash reporting the way main() does
 // and dies of a panic in a goroutine, which no recover() of ours can catch.
+// With mainHelperVersionEnv set, it is the adapter itself: see runMain.
 func TestMain(m *testing.M) {
+	if version := os.Getenv(mainHelperVersionEnv); version != "" {
+		adapterVersion = version
+		main()
+		os.Exit(0)
+	}
 	if dir := os.Getenv(crashHelperDirEnv); dir != "" {
 		if _, err := setupCrashReporting(dir, "helper", crashReportHeader("simulator", time.Now())); err != nil {
 			os.Stderr.WriteString("setupCrashReporting(): " + err.Error() + "\n")
