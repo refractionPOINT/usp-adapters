@@ -22,6 +22,7 @@ import (
 	"github.com/refractionPOINT/usp-adapters/bitwarden"
 	"github.com/refractionPOINT/usp-adapters/box"
 	"github.com/refractionPOINT/usp-adapters/cato"
+	"github.com/refractionPOINT/usp-adapters/cortex_xdr"
 	"github.com/refractionPOINT/usp-adapters/cylance"
 	"github.com/refractionPOINT/usp-adapters/defender"
 	"github.com/refractionPOINT/usp-adapters/duo"
@@ -464,6 +465,11 @@ func runAdapter(ctx context.Context, method string, configs Configuration, showC
 		configs.PrismaSaaS.ClientOptions.Architecture = "usp_adapter"
 		configToShow = configs.PrismaSaaS
 		client, chRunning, err = usp_prisma_saas.NewPrismaSaaSAdapter(ctx, configs.PrismaSaaS)
+	} else if method == "cortex_xdr" {
+		configs.CortexXDR.ClientOptions = applyLogging(configs.CortexXDR.ClientOptions)
+		configs.CortexXDR.ClientOptions.Architecture = "usp_adapter"
+		configToShow = configs.CortexXDR
+		client, chRunning, err = usp_cortex_xdr.NewCortexXDRAdapter(ctx, configs.CortexXDR)
 	} else {
 		return nil, nil, errors.New(logError("unknown adapter_type: %s", method))
 	}
