@@ -1,7 +1,13 @@
+# The image to take the adapter from. The release build passes the one it has
+# just built, so this image holds the adapter of its own version. By default,
+# the latest release.
+ARG ADAPTER_IMAGE=refractionpoint/lc-adapter:latest
+FROM ${ADAPTER_IMAGE} AS adapter
+
 FROM ubuntu
 
-RUN apt-get update && apt-get install -y wget
-RUN wget https://downloads.limacharlie.io/adapter/linux/64 -O lc_adapter && chmod +x lc_adapter
+RUN apt-get update && apt-get install -y ca-certificates
+COPY --from=adapter /general ./lc_adapter
 
 ADD run.sh .
 RUN chmod +x run.sh

@@ -268,6 +268,63 @@ func TestMacOSInfoPlistIsEmbeddedBeforeSigning(t *testing.T) {
 	}
 }
 
+// The zeek, zeek-extract and k8s-pods images take the adapter from the
+// lc-adapter image of the same build. They used to download it from the public
+// link, which points at an earlier release while the build runs: the images
+// tagged v1.32.74 held the adapter 1.32.72.
+func TestContainerImagesHoldTheAdapterOfTheirOwnRelease(t *testing.T) {
+	b := loadReleaseBuild(t)
+
+	const adapterImage = "refractionpoint/lc-adapter:$TAG_NAME"
+	found := map[string]bool{"build-docker-general": false}
+	dockerfiles := map[string]string{
+		"build-docker-zeek":         "../containers/zeek/Dockerfile",
+		"build-docker-zeek-extract": "../containers/zeek_extract/Dockerfile",
+		"build-docker-k8s-pods":     "../containers/k8s_pods/Dockerfile",
+	}
+	for i, s := range b.Steps {
+		args := strings.Join(s.Args, " ")
+		if s.ID == "build-docker-general" {
+			found[s.ID] = true
+			if !strings.Contains(args, "-t "+adapterImage+" ") {
+				t.Errorf("step %q does not tag %s", s.ID, adapterImage)
+			}
+			continue
+		}
+		file, ok := dockerfiles[s.ID]
+		if !ok {
+			continue
+		}
+		found[s.ID] = true
+		if !strings.Contains(args, "--build-arg ADAPTER_IMAGE="+adapterImage+" ") {
+			t.Errorf("step %q does not take the adapter from %s", s.ID, adapterImage)
+		}
+		if !stepsBefore(b.Steps, i)["build-docker-general"] {
+			t.Errorf("step %q does not wait for build-docker-general", s.ID)
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("reading %s: %v", file, err)
+		}
+		for _, want := range []string{"FROM ${ADAPTER_IMAGE} AS adapter\n", "COPY --from=adapter /general ./lc_adapter\n"} {
+			if !strings.Contains(string(data), want) {
+				t.Errorf("%s: missing %q", file, strings.TrimSpace(want))
+			}
+		}
+		if strings.Contains(string(data), "downloads.limacharlie.io") {
+			t.Errorf("%s downloads the adapter from the public link", file)
+		}
+	}
+	for id := range dockerfiles {
+		if !found[id] {
+			t.Errorf("step %q not found", id)
+		}
+	}
+	if !found["build-docker-general"] {
+		t.Error(`step "build-docker-general" not found`)
+	}
+}
+
 // Every build of the adapter that we ship or check carries the flags that
 // keep it small (see the README's "Building" section). A build line added
 // without them would ship a binary several times larger.
