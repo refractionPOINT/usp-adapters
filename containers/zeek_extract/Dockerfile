@@ -1,8 +1,14 @@
+# The image to take the adapter from. The release build passes the one it has
+# just built, so this image holds the adapter of its own version. By default,
+# the latest release.
+ARG ADAPTER_IMAGE=refractionpoint/lc-adapter:latest
+FROM ${ADAPTER_IMAGE} AS adapter
+
 FROM zeek/zeek
 
-RUN apt-get update && apt-get install -y wget python3 python3-pip inotify-tools
+RUN apt-get update && apt-get install -y ca-certificates python3 python3-pip inotify-tools
 RUN pip3 install limacharlie --break-system-packages
-RUN wget https://downloads.limacharlie.io/adapter/linux/64 -O lc_adapter && chmod +x lc_adapter
+COPY --from=adapter /general ./lc_adapter
 
 ENV IFACE=eth0
 
