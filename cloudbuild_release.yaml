@@ -9,21 +9,24 @@ steps:
   entrypoint: 'bash'
   args: ['-c', 'docker build -f ./containers/general/Dockerfile --build-arg ADAPTER_VERSION=$TAG_NAME -t refractionpoint/lc-adapter:$TAG_NAME -t gcr.io/$PROJECT_ID/github.com/refractionpoint/usp-adapters/lc-adapter:$TAG_NAME -t refractionpoint/lc-adapter:latest .']
   waitFor: ['get-github-keys']
+# These images take the adapter from the lc-adapter image built above, so they
+# wait for it. They used to download it from the public link, which still
+# points at an earlier release while this build runs.
 - name: 'gcr.io/cloud-builders/docker'
   id: build-docker-zeek
   entrypoint: 'bash'
-  args: ['-c', 'cd ./containers/zeek/ && docker build -f ./Dockerfile -t refractionpoint/lc-adapter-zeek:$TAG_NAME -t refractionpoint/lc-adapter-zeek:latest .']
-  waitFor: ['get-github-keys']
+  args: ['-c', 'cd ./containers/zeek/ && docker build -f ./Dockerfile --build-arg ADAPTER_IMAGE=refractionpoint/lc-adapter:$TAG_NAME -t refractionpoint/lc-adapter-zeek:$TAG_NAME -t refractionpoint/lc-adapter-zeek:latest .']
+  waitFor: ['build-docker-general']
 - name: 'gcr.io/cloud-builders/docker'
   id: build-docker-zeek-extract
   entrypoint: 'bash'
-  args: ['-c', 'cd ./containers/zeek_extract/ && docker build -f ./Dockerfile -t refractionpoint/lc-adapter-zeek-extract:$TAG_NAME -t refractionpoint/lc-adapter-zeek-extract:latest .']
-  waitFor: ['get-github-keys']
+  args: ['-c', 'cd ./containers/zeek_extract/ && docker build -f ./Dockerfile --build-arg ADAPTER_IMAGE=refractionpoint/lc-adapter:$TAG_NAME -t refractionpoint/lc-adapter-zeek-extract:$TAG_NAME -t refractionpoint/lc-adapter-zeek-extract:latest .']
+  waitFor: ['build-docker-general']
 - name: 'gcr.io/cloud-builders/docker'
   id: build-docker-k8s-pods
   entrypoint: 'bash'
-  args: ['-c', 'cd ./containers/k8s_pods/ && docker build -f ./Dockerfile -t refractionpoint/lc-adapter-k8s-pods:$TAG_NAME -t refractionpoint/lc-adapter-k8s-pods:latest .']
-  waitFor: ['get-github-keys']
+  args: ['-c', 'cd ./containers/k8s_pods/ && docker build -f ./Dockerfile --build-arg ADAPTER_IMAGE=refractionpoint/lc-adapter:$TAG_NAME -t refractionpoint/lc-adapter-k8s-pods:$TAG_NAME -t refractionpoint/lc-adapter-k8s-pods:latest .']
+  waitFor: ['build-docker-general']
 
 # Adapters
 #
