@@ -22,8 +22,8 @@
 # Set ADAPTER_VERSION to stamp the release version into the binary.
 set -euo pipefail
 
-LEGACY_GO_VERSION='1.27.4-1'
-LEGACY_GO_SHA256='ac19ede77803f1b7e1de6bd43fa01882c6b16e8efd06a78416392a08bca99bc2'
+LEGACY_GO_VERSION='1.27.5-1'
+LEGACY_GO_SHA256='7cecb13530157e53ebce99b911651f308affce166160b8d4013213ef78f9c3bf'
 
 if [ $# -ne 2 ]; then
   echo "usage: $0 <output.exe> <package>" >&2
