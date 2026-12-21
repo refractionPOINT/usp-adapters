@@ -390,6 +390,7 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 	isFirstRun := true
 	lastCreatedAt := ""
 	isDataFound := false
+	answered := false
 	for isFirstRun || isDataFound || !a.doStop.WaitFor(a.conf.TimeBetweenRequests) {
 		isDataFound = false
 		qValues := url.Values{}
@@ -416,7 +417,7 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 				qValues.Set("cursor", nextPage)
 			}
 
-			resp, keepRunning := a.getWithRetry(endpoint, qValues)
+			resp, keepRunning := a.getWithRetry(&answered, endpoint, qValues)
 			if !keepRunning {
 				return
 			}
@@ -515,12 +516,13 @@ func (a *SentinelOneAdapter) ship(msg *protocol.DataMessage) bool {
 // the adapter is stopping, or a permanent error (auth failure, bad request)
 // stopped it. A (nil, true) result means the retries were exhausted and the
 // caller should retain its query and retry the same page next interval.
-func (a *SentinelOneAdapter) getWithRetry(endpoint string, qValues url.Values) (*SentinelOnePagedData, bool) {
+// answered is the feed's, see callWithRetry.
+func (a *SentinelOneAdapter) getWithRetry(answered *bool, endpoint string, qValues url.Values) (*SentinelOnePagedData, bool) {
 	a.applyScope(qValues)
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetching from %s?%s", endpoint, qValues.Encode()))
 
 	var resp *SentinelOnePagedData
-	ok, keepRunning := a.callWithRetry("GetFromAPI()", func() error {
+	ok, keepRunning := a.callWithRetry(answered, "GetFromAPI()", func() error {
 		var err error
 		resp, err = a.s1Client.GetFromAPI(a.ctx, endpoint, qValues)
 		return err
@@ -536,7 +538,14 @@ func (a *SentinelOneAdapter) getWithRetry(endpoint string, qValues url.Values) (
 // calling goroutine should exit: the adapter is stopping, or a permanent error
 // (auth failure, bad request) stopped it. (false, true) means the retries were
 // exhausted and the caller should retain its query and retry next interval.
-func (a *SentinelOneAdapter) callWithRetry(name string, call func() error) (ok bool, keepRunning bool) {
+//
+// answered belongs to the calling feed and is set by its first successful call.
+// From then on the feed has a place to resume from, so exhausted retries are
+// reported as advisory: an embedder that restarted the adapter instead would
+// begin again at "now" and skip the records of the outage. A feed that was never
+// answered has no place to lose and may be misconfigured (a wrong domain, for
+// example), so its report stays an ordinary error.
+func (a *SentinelOneAdapter) callWithRetry(answered *bool, name string, call func() error) (ok bool, keepRunning bool) {
 	var err error
 	for attempt := 0; attempt < a.conf.MaxRetryAttempts; attempt++ {
 		if a.doStop.IsSet() {
@@ -545,6 +554,7 @@ func (a *SentinelOneAdapter) callWithRetry(name string, call func() error) (ok b
 
 		err = call()
 		if err == nil {
+			*answered = true
 			return true, true
 		}
 
@@ -585,8 +595,11 @@ func (a *SentinelOneAdapter) callWithRetry(name string, call func() error) (ok b
 	// next interval (don't stop the entire adapter for persistent transient
 	// errors).
 	if a.conf.ClientOptions.OnError != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf(
-			"%s: failed after %d attempts: %v", name, a.conf.MaxRetryAttempts, err))
+		err = fmt.Errorf("%s: failed after %d attempts: %v", name, a.conf.MaxRetryAttempts, err)
+		if *answered {
+			err = utils.PersistentVendorFailure(err)
+		}
+		a.conf.ClientOptions.OnError(err)
 	}
 	return false, true
 }
@@ -607,6 +620,7 @@ func (a *SentinelOneAdapter) fetchAgents() {
 	// forever.
 	shippedAgents := map[string]string{}
 
+	answered := false
 	isFirstRun := true
 	for isFirstRun || !a.doStop.WaitFor(a.conf.AgentsPollInterval) {
 		isFirstRun = false
@@ -619,7 +633,7 @@ func (a *SentinelOneAdapter) fetchAgents() {
 		qValues.Set("limit", agentsPageLimit)
 		qValues.Set("isDecommissioned", "false")
 		for !a.doStop.IsSet() {
-			resp, keepRunning := a.getWithRetry(agentsEndpoint, qValues)
+			resp, keepRunning := a.getWithRetry(&answered, agentsEndpoint, qValues)
 			if !keepRunning {
 				return
 			}
