@@ -69,6 +69,21 @@ func (d *SentinelOnePagedData) NextPageCursor() string {
 	return ""
 }
 
+// readResponse returns the body of a 200 response and an *HTTPError for any other
+// status. The status alone decides how an HTTPError is handled, so it carries
+// whatever could be read of its body. A 200 that breaks off is a network
+// failure, which isTransientError recognizes by its text.
+func readResponse(resp *http.Response, u string) ([]byte, error) {
+	body, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, &HTTPError{StatusCode: resp.StatusCode, URL: u, Body: string(body)}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response %q: %v", u, err)
+	}
+	return body, nil
+}
+
 // GetFromAPI retrieves data from the API based on the provided options
 func (c *SentinelOneClient) GetFromAPI(ctx context.Context, endpoint string, opts url.Values) (*SentinelOnePagedData, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s%s", c.baseURL, endpoint), nil)
@@ -89,21 +104,13 @@ func (c *SentinelOneClient) GetFromAPI(ctx context.Context, endpoint string, opt
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		// Read the response body for an error message
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read response body %q: %v", req.URL.String(), err)
-		}
-		return nil, &HTTPError{
-			StatusCode: resp.StatusCode,
-			URL:        req.URL.String(),
-			Body:       string(body),
-		}
+	body, err := readResponse(resp, req.URL.String())
+	if err != nil {
+		return nil, err
 	}
 
 	var result SentinelOnePagedData
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode response %q: %v", req.URL.String(), err)
 	}
 
@@ -190,20 +197,13 @@ func (c *SentinelOneClient) PostUnifiedAlertsQuery(ctx context.Context, endpoint
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		respBody, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read response body %q: %v", u, err)
-		}
-		return nil, &HTTPError{
-			StatusCode: resp.StatusCode,
-			URL:        u,
-			Body:       string(respBody),
-		}
+	respBody, err := readResponse(resp, u)
+	if err != nil {
+		return nil, err
 	}
 
 	var result unifiedAlertsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(respBody)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode response %q: %v", u, err)
 	}
 	messages := make([]string, 0, len(result.Errors))

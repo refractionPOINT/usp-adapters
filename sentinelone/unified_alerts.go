@@ -187,6 +187,7 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 	var endMs int64
 	cursor := ""
 
+	answered := false
 	isFirstRun := true
 	for isFirstRun || !a.doStop.WaitFor(a.conf.TimeBetweenRequests) {
 		isFirstRun = false
@@ -206,7 +207,7 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 		for !a.doStop.IsSet() {
 			req := a.unifiedAlertsRequest(product, startMs, endMs, cursor)
 			var page *UnifiedAlertsPage
-			ok, keepRunning := a.callWithRetry("PostUnifiedAlertsQuery()", func() error {
+			ok, keepRunning := a.callWithRetry(&answered, "PostUnifiedAlertsQuery()", func() error {
 				var err error
 				page, err = a.s1Client.PostUnifiedAlertsQuery(a.ctx, unifiedAlertsEndpoint, req)
 				return err
