@@ -78,8 +78,9 @@ func isTransientError(err error) bool {
 		return false
 	}
 
-	if strings.Contains(errStr, "failed to execute request") {
-		// This could be timeout, connection refused, DNS failure, etc.
+	if strings.Contains(errStr, "failed to execute request") || strings.Contains(errStr, "failed to read response") {
+		// This could be timeout, connection refused, DNS failure, a connection
+		// lost halfway through the response, etc.
 		return true
 	}
 
@@ -540,11 +541,11 @@ func (a *SentinelOneAdapter) getWithRetry(answered *bool, endpoint string, qValu
 // exhausted and the caller should retain its query and retry next interval.
 //
 // answered belongs to the calling feed and is set by its first successful call.
-// From then on the feed has a place to resume from, so exhausted retries are
-// reported as advisory: an embedder that restarted the adapter instead would
-// begin again at "now" and skip the records of the outage. A feed that was never
-// answered has no place to lose and may be misconfigured (a wrong domain, for
-// example), so its report stays an ordinary error.
+// From then on the feed has progress to lose, so exhausted retries are reported
+// as advisory: an embedder that restarted the adapter instead would begin again
+// at the configured start_time, or at "now" without one, and skip the records of
+// the outage. A feed that was never answered may be misconfigured (a wrong
+// domain, for example), so its report stays an ordinary error.
 func (a *SentinelOneAdapter) callWithRetry(answered *bool, name string, call func() error) (ok bool, keepRunning bool) {
 	var err error
 	for attempt := 0; attempt < a.conf.MaxRetryAttempts; attempt++ {
