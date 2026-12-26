@@ -183,19 +183,7 @@ func main() {
 	}
 	adapters := newAdapterSet()
 	healthCheckPortRequested := 0
-	starter := &configStarter{
-		set: adapters,
-		newWatcher: func(oid, confGUID string) (confWatcher, map[string]interface{}, error) {
-			c, data, err := confupdateclient.NewConfUpdateClient(oid, confGUID, &limacharlie.LCLoggerZerolog{})
-			if err != nil {
-				return nil, nil, err
-			}
-			return c, data, nil
-		},
-		run: func(m string, c Configuration, showConfig bool) (USPClient, chan struct{}, error) {
-			return runAdapter(context.Background(), m, c, showConfig)
-		},
-	}
+	starter := newConfigStarter(adapters)
 	for _, config := range configsToRun {
 		if err := starter.startConfig(method, config); err != nil {
 			exitProcess(1)
@@ -230,6 +218,24 @@ func main() {
 	// Report repeats still folded in the limiters before exiting.
 	flushLogLimiters(true)
 	log("exited")
+}
+
+// newConfigStarter returns the starter that runs real adapters in set and
+// gets cloud-managed configs from LimaCharlie.
+func newConfigStarter(set *adapterSet) *configStarter {
+	return &configStarter{
+		set: set,
+		newWatcher: func(oid, confGUID string) (confWatcher, map[string]interface{}, error) {
+			c, data, err := confupdateclient.NewConfUpdateClient(oid, confGUID, &limacharlie.LCLoggerZerolog{})
+			if err != nil {
+				return nil, nil, err
+			}
+			return c, data, nil
+		},
+		run: func(m string, c Configuration, showConfig bool) (USPClient, chan struct{}, error) {
+			return runAdapter(context.Background(), m, c, showConfig)
+		},
+	}
 }
 
 func runAdapter(ctx context.Context, method string, configs Configuration, showConfig bool) (USPClient, chan struct{}, error) {

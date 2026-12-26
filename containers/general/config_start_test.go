@@ -35,6 +35,8 @@ type runRecorder struct {
 	mu   sync.Mutex
 	runs []startedRun
 	err  error
+	// adapters are those that started.
+	adapters []*fakeAdapter
 }
 
 func (r *runRecorder) run(method string, c Configuration, showConfig bool) (USPClient, chan struct{}, error) {
@@ -45,6 +47,7 @@ func (r *runRecorder) run(method string, c Configuration, showConfig bool) (USPC
 		return nil, nil, r.err
 	}
 	a := &fakeAdapter{method: method, config: c, chRunning: make(chan struct{})}
+	r.adapters = append(r.adapters, a)
 	return a, a.chRunning, nil
 }
 
@@ -179,4 +182,84 @@ func TestStartConfigErrors(t *testing.T) {
 			t.Fatal("a failed adapter is in the set")
 		}
 	})
+}
+
+// This is how the Windows service runs: a cloud-managed config is fetched and
+// its adapter runs until the service is told to stop.
+func TestRunUntilStoppedRunsCloudManagedConfigUntilStop(t *testing.T) {
+	starter, rec, _ := newTestConfigStarter(t, map[string]interface{}{
+		"sensor_type": "syslog",
+		"syslog":      map[string]interface{}{"port": 1514},
+	})
+	starter.hideConfig = true
+	stop := make(chan struct{})
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- starter.runUntilStopped("cloud", []*Configuration{cloudManaged(), {}}, stop, func() { close(started) })
+	}()
+
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("returned before it was told to stop: %v", err)
+	case <-time.After(failAfter):
+		t.Fatal("did not start")
+	}
+	if got := rec.methods(); len(got) != 2 || got[0] != "syslog" {
+		t.Fatalf("adapter types started = %v, want the one of the cloud config first", got)
+	}
+	if rec.runs[0].config.Syslog.Port != 1514 {
+		t.Errorf("port %d, want the one of the cloud config", rec.runs[0].config.Syslog.Port)
+	}
+	if rec.runs[1].showConfig {
+		t.Error("the config is shown")
+	}
+	if n := trackedCount(starter.set); n != 2 {
+		t.Fatalf("%d adapters running, want 2", n)
+	}
+
+	close(stop)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(failAfter):
+		t.Fatal("did not stop")
+	}
+	for i, a := range rec.adapters {
+		if a.closes() != 1 {
+			t.Errorf("adapter %d closed %d times, want 1", i, a.closes())
+		}
+	}
+}
+
+func TestRunUntilStoppedReturnsWhenAnAdapterStops(t *testing.T) {
+	starter, rec, _ := newTestConfigStarter(t, nil)
+	err := starter.runUntilStopped("syslog", []*Configuration{{}, {}}, make(chan struct{}), func() {
+		rec.adapters[1].stop()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.adapters[0].closes() != 1 {
+		t.Error("the other adapter was left running")
+	}
+}
+
+func TestRunUntilStoppedClosesWhatStartedWhenOneFails(t *testing.T) {
+	starter, rec, _ := newTestConfigStarter(t, nil)
+	starter.newWatcher = func(string, string) (confWatcher, map[string]interface{}, error) {
+		return nil, nil, errors.New("no such config")
+	}
+	err := starter.runUntilStopped("syslog", []*Configuration{{}, cloudManaged()}, make(chan struct{}), func() {
+		t.Error("reported as started")
+	})
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if len(rec.adapters) != 1 || rec.adapters[0].closes() != 1 {
+		t.Error("the adapter that started was left running")
+	}
 }

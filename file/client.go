@@ -91,6 +91,13 @@ type tailInfo struct {
 	released     bool
 	releasedAt   time.Time
 	staleReopens int
+	// notFollowed is set once the additions that no_follow leaves out have
+	// been reported.
+	notFollowed bool
+	// cutShort is set when the tail was stopped for inactivity before its
+	// handler was done, as for a file that waits for its turn with
+	// serialize_files.
+	cutShort bool
 	// processedAsParquet marks entries created by the Parquet decode path.
 	// These have no tail goroutine — the file was read once, decoded, and
 	// emitted as JSON lines — so the poll loop must skip tail/inactivity
@@ -132,6 +139,8 @@ type FileAdapter struct {
 	// staleCooldownOverride replaces staleHandleCooldown when non-zero, so
 	// tests need not wait it out.
 	staleCooldownOverride time.Duration
+	// pollingInterval replaces defaultPollingInterval when non-zero (tests).
+	pollingInterval time.Duration
 }
 
 func (c *FileConfig) Validate() error {
@@ -211,6 +220,11 @@ func (a *FileAdapter) pollFiles() {
 		if a.ctx.Err() != nil {
 			a.conf.ClientOptions.DebugLog("[POLL] context cancelled, exiting poll loop")
 			return
+		}
+
+		pollingInterval := a.pollingInterval
+		if pollingInterval == 0 {
+			pollingInterval = defaultPollingInterval
 		}
 
 		pollCycle++
@@ -299,7 +313,16 @@ func (a *FileAdapter) pollFiles() {
 				}
 				if info.isInactive {
 					// validate if an inactive file has been modified recently and we need to tail it
-					if now.Sub(modTime) <= a.reactivationThreshold {
+					if now.Sub(modTime) > a.reactivationThreshold {
+						continue
+					}
+					if a.conf.NoFollow && !info.cutShort && !isReplaced(info, stat) {
+						// The file was read whole. isStaleHandle tells a
+						// change from a file that just became inactive.
+						if a.isStaleHandle(info, stat) {
+							a.reportNotFollowed(path, info)
+						}
+					} else {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[REACTIVATION] File reactivated: %s | inode=%d | restarting from beginning | mtime=%s",
 							path, currentInode, modTime.Format(time.RFC3339)))
 
@@ -314,6 +337,8 @@ func (a *FileAdapter) pollFiles() {
 							path, !a.conf.NoFollow, !a.conf.NoFollow, a.conf.Poll))
 
 						info.isInactive = false
+						info.cutShort = false
+						info.notFollowed = false
 						info.lastActive = modTime
 						info.inode = currentInode // Update to current inode
 						info.openStat = pinFileID(stat)
@@ -336,6 +361,7 @@ func (a *FileAdapter) pollFiles() {
 						// Reactivation will start from offset 0, which is safe even if we miss some data
 						a.conf.ClientOptions.DebugLog(fmt.Sprintf("[INACTIVITY] Stopping tail for %s (will restart from beginning if reactivated)", path))
 
+						info.cutShort = !handlerEnded(info)
 						err := info.tail.Stop()
 						if err != nil {
 							a.conf.ClientOptions.OnError(fmt.Errorf("error stopping tail: %v", err))
@@ -352,7 +378,11 @@ func (a *FileAdapter) pollFiles() {
 					}
 
 					if !info.isInactive && a.isStaleHandle(info, stat) {
-						a.releaseStale(path, info)
+						if a.conf.NoFollow && !isReplaced(info, stat) {
+							a.reportNotFollowed(path, info)
+						} else {
+							a.releaseStale(path, info)
+						}
 					}
 				}
 			} else {
@@ -481,7 +511,7 @@ func (a *FileAdapter) pollFiles() {
 		// select-on-Done so Close() doesn't have to wait a full poll
 		// interval for the loop to wake up and notice the cancellation.
 		select {
-		case <-time.After(defaultPollingInterval):
+		case <-time.After(pollingInterval):
 		case <-a.ctx.Done():
 			return
 		}
@@ -555,6 +585,34 @@ func (a *FileAdapter) isStaleHandle(info *tailInfo, stat os.FileInfo) bool {
 	return stale
 }
 
+// isReplaced reports whether another file than the one info's tail opened, or
+// a shorter one, now sits at its path: a rotation that inode tracking cannot
+// see, as on Windows, or a rewrite. Callers hold a.mu.
+func isReplaced(info *tailInfo, stat os.FileInfo) bool {
+	return !os.SameFile(info.openStat, stat) || stat.Size() < info.resumeOffset.Load()
+}
+
+// handlerEnded reports whether the handler of info's tail is done: with
+// no_follow, the file was read to its end. Callers hold a.mu.
+func handlerEnded(info *tailInfo) bool {
+	select {
+	case <-info.handlerDone:
+		return true
+	default:
+		return false
+	}
+}
+
+// reportNotFollowed says, once per file, that a file grew after it was read
+// and that no_follow leaves the additions out. Callers hold a.mu.
+func (a *FileAdapter) reportNotFollowed(path string, info *tailInfo) {
+	if info.notFollowed || !handlerEnded(info) {
+		return
+	}
+	info.notFollowed = true
+	a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed after it was read: additions are not sent because no_follow is set", path))
+}
+
 // staleCooldown is how long a stale file is left with no handle open before
 // it is reopened (see staleHandleCooldown). Tests shorten it.
 func (a *FileAdapter) staleCooldown() time.Duration {
@@ -612,10 +670,10 @@ func (a *FileAdapter) releaseStale(path string, info *tailInfo) {
 func (a *FileAdapter) reopenReleased(path string, info *tailInfo, stat os.FileInfo) {
 	info.released = false
 	offset := info.resumeOffset.Load()
-	// A different or shorter file now sits at this path (a rotation that
-	// inode tracking cannot see, as on Windows, or a rewrite): read it from
-	// the start, as the tail itself would on a reopen.
-	if !os.SameFile(info.openStat, stat) || stat.Size() < offset {
+	// Read a replaced file from the start, as the tail itself would on a
+	// reopen. With no_follow, only a replaced file is released: it may have
+	// grown past offset since.
+	if a.conf.NoFollow || isReplaced(info, stat) {
 		offset = 0
 	}
 	t, err := tail.TailFile(path, a.tailConfig(&tail.SeekInfo{Offset: offset, Whence: io.SeekStart}))
@@ -627,6 +685,7 @@ func (a *FileAdapter) reopenReleased(path string, info *tailInfo, stat os.FileIn
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("[STALE HANDLE] reopened %s at offset=%d", path, offset))
 	info.openStat = pinFileID(stat)
 	info.seenModTime = time.Time{}
+	info.notFollowed = false
 	a.startTail(info, t, offset)
 }
 

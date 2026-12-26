@@ -5,6 +5,7 @@ package usp_bigquery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -52,11 +53,49 @@ func TestBigQueryConfigValidate(t *testing.T) {
 	}
 }
 
+// The interval between two runs is checked when the config is saved. Only a
+// one-time load, which has no second run, may leave it out.
+func TestBigQueryConfigValidateQueryInterval(t *testing.T) {
+	cases := []struct {
+		interval  string
+		isOneTime bool
+		wantErr   string
+	}{
+		{"15m", false, ""},
+		{"1h30m", false, ""},
+		{"", false, "missing query_interval"},
+		{"15", false, "invalid query_interval"},
+		{"15 minutes", false, "invalid query_interval"},
+		{"0s", false, "query_interval must be longer than 0"},
+		{"-5m", false, "query_interval must be longer than 0"},
+		{"", true, ""},
+		{"0s", true, ""},
+		{"1h", true, ""},
+		{"soon", true, "invalid query_interval"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%q one-time=%v", tc.interval, tc.isOneTime), func(t *testing.T) {
+			c := validConfig()
+			c.QueryInterval = tc.interval
+			c.IsOneTimeLoad = tc.isOneTime
+			err := c.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 // A malformed query_interval is rejected at start-up. The client is built
 // without credentials and the USP client is a sink, so nothing leaves the
 // process.
 func TestNewBigQueryAdapterRejectsBadInterval(t *testing.T) {
-	for _, interval := range []string{"", "five minutes"} {
+	for interval, wantErr := range map[string]string{
+		"":             "missing query_interval",
+		"five minutes": "invalid query_interval",
+	} {
 		c := validConfig()
 		c.QueryInterval = interval
 		c.ServiceAccountCreds = "-"
@@ -70,25 +109,56 @@ func TestNewBigQueryAdapterRejectsBadInterval(t *testing.T) {
 		}
 		a, stopped, err := NewBigQueryAdapter(context.Background(), c)
 		require.Error(t, err, "query_interval %q", interval)
-		require.Contains(t, err.Error(), "invalid query interval")
+		require.Contains(t, err.Error(), wantErr)
 		require.Nil(t, a)
 		require.Nil(t, stopped)
 	}
 }
 
 // fakeBigQuery is a minimal BigQuery REST API: jobs.query (the client's fast
-// path), jobs.getQueryResults and tables.get.
+// path) and jobs.getQueryResults.
 type fakeBigQuery struct {
-	tableSchema []map[string]string // tables.get schema
-	querySchema []map[string]string // jobs.query result schema
-	rows        [][]string          // jobs.query rows, as BigQuery's string cells
-	queryStatus int                 // non-zero: jobs.query fails with this code
-	tableStatus int                 // non-zero: tables.get fails with this code
+	querySchema []field // jobs.query result schema
+	rows        [][]any // jobs.query rows, as BigQuery's cells: see cell
+	queryStatus int     // non-zero: jobs.query fails with this code
 
 	mu         sync.Mutex
 	queries    []map[string]interface{}
-	tableGets  []string
 	unexpected []string
+}
+
+// field is one column of a schema, or one field of a RECORD.
+type field struct {
+	Name             string            `json:"name"`
+	Type             string            `json:"type"`
+	Mode             string            `json:"mode,omitempty"`
+	Fields           []field           `json:"fields,omitempty"`
+	RangeElementType map[string]string `json:"rangeElementType,omitempty"`
+}
+
+// The value of a RECORD and of a REPEATED column.
+type (
+	record   []any
+	repeated []any
+)
+
+// cell encodes a value the way the REST API returns it.
+func cell(v any) map[string]any {
+	switch v := v.(type) {
+	case record:
+		return map[string]any{"v": map[string]any{"f": cells(v)}}
+	case repeated:
+		return map[string]any{"v": cells(v)}
+	}
+	return map[string]any{"v": v}
+}
+
+func cells(values []any) []any {
+	out := []any{}
+	for _, v := range values {
+		out = append(out, cell(v))
+	}
+	return out
 }
 
 func (f *fakeBigQuery) serve(w http.ResponseWriter, r *http.Request) {
@@ -116,11 +186,7 @@ func (f *fakeBigQuery) serve(w http.ResponseWriter, r *http.Request) {
 		if len(f.rows) > 0 {
 			rows := []interface{}{}
 			for _, row := range f.rows {
-				cells := []interface{}{}
-				for _, v := range row {
-					cells = append(cells, map[string]string{"v": v})
-				}
-				rows = append(rows, map[string]interface{}{"f": cells})
+				rows = append(rows, map[string]interface{}{"f": cells(row)})
 			}
 			resp["rows"] = rows
 		}
@@ -133,22 +199,6 @@ func (f *fakeBigQuery) serve(w http.ResponseWriter, r *http.Request) {
 			"jobReference": map[string]string{"projectId": parts[1], "jobId": parts[3], "location": "US"},
 			"schema":       map[string]interface{}{"fields": f.querySchema},
 			"totalRows":    "0",
-		})
-	case r.Method == http.MethodGet && len(parts) == 6 && parts[0] == "projects" && parts[2] == "datasets" && parts[4] == "tables":
-		f.mu.Lock()
-		f.tableGets = append(f.tableGets, strings.Join([]string{parts[1], parts[3], parts[5]}, "."))
-		f.mu.Unlock()
-		if f.tableStatus != 0 {
-			writeError(w, f.tableStatus, "notFound", "Not found: Table")
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"kind":             "bigquery#table",
-			"tableReference":   map[string]string{"projectId": parts[1], "datasetId": parts[3], "tableId": parts[5]},
-			"schema":           map[string]interface{}{"fields": f.tableSchema},
-			"type":             "TABLE",
-			"creationTime":     "1700000000000",
-			"lastModifiedTime": "1700000000000",
 		})
 	default:
 		f.mu.Lock()
@@ -169,11 +219,11 @@ func writeError(w http.ResponseWriter, code int, reason, msg string) {
 	})
 }
 
-var eventsSchema = []map[string]string{
-	{"name": "id", "type": "INTEGER"},
-	{"name": "user", "type": "STRING"},
-	{"name": "allowed", "type": "BOOLEAN"},
-	{"name": "score", "type": "FLOAT"},
+var eventsSchema = []field{
+	{Name: "id", Type: "INTEGER"},
+	{Name: "user", Type: "STRING"},
+	{Name: "allowed", Type: "BOOLEAN"},
+	{Name: "score", Type: "FLOAT"},
 }
 
 // newTestAdapter wires a BigQueryAdapter to the fake BigQuery API and to a
@@ -228,9 +278,8 @@ func payloadJSON(t *testing.T, m *protocol.DataMessage) string {
 // BigQuery's types decoded, and stamped with the time it was read.
 func TestLookupAndSendShipsRows(t *testing.T) {
 	f := &fakeBigQuery{
-		tableSchema: eventsSchema,
 		querySchema: eventsSchema,
-		rows: [][]string{
+		rows: [][]any{
 			{"1", "alice", "true", "0.5"},
 			{"2", "bob", "false", "1.25"},
 		},
@@ -256,13 +305,92 @@ func TestLookupAndSendShipsRows(t *testing.T) {
 	require.Len(t, f.queries, 1)
 	require.Equal(t, a.conf.SqlQuery, f.queries[0]["query"])
 	require.Equal(t, false, f.queries[0]["useLegacySql"])
-	// Column names come from the configured table, which may live in another
-	// project than the one the query is billed to.
-	require.Equal(t, []string{"data-project.security.events"}, f.tableGets)
+}
+
+// The columns are named as in the result of the query, which selects, renames
+// and reorders those of the table. Fields of a RECORD keep their names too.
+func TestLookupAndSendNamesColumnsAfterTheResult(t *testing.T) {
+	f := &fakeBigQuery{
+		querySchema: []field{
+			{Name: "score", Type: "FLOAT"},
+			{Name: "who", Type: "STRING"},
+			{Name: "source", Type: "RECORD", Fields: []field{
+				{Name: "ip", Type: "STRING"},
+				{Name: "geo", Type: "RECORD", Fields: []field{{Name: "country", Type: "STRING"}}},
+			}},
+			{Name: "tags", Type: "STRING", Mode: "REPEATED"},
+			{Name: "ports", Type: "RECORD", Mode: "REPEATED", Fields: []field{
+				{Name: "number", Type: "INTEGER"},
+				{Name: "seen", Type: "DATE", Mode: "REPEATED"},
+			}},
+			{Name: "no_record", Type: "RECORD", Fields: []field{{Name: "ip", Type: "STRING"}}},
+			{Name: "f0_", Type: "INTEGER"},
+		},
+		rows: [][]any{{
+			"0.5", "alice",
+			record{"192.0.2.1", record{"CA"}},
+			repeated{"a", "b"},
+			repeated{record{"22", repeated{"2026-12-24", "2026-12-25"}}, record{"443", repeated{}}},
+			nil,
+			"7",
+		}},
+	}
+	a, received := newTestAdapter(t, f)
+
+	require.NoError(t, a.lookupAndSend(context.Background()))
+	require.JSONEq(t, `{
+		"score": 0.5,
+		"who": "alice",
+		"source": {"ip": "192.0.2.1", "geo": {"country": "CA"}},
+		"tags": ["a", "b"],
+		"ports": [{"number": 22, "seen": ["2026-12-24", "2026-12-25"]}, {"number": 443, "seen": []}],
+		"no_record": null,
+		"f0_": 7
+	}`, payloadJSON(t, receiveN(t, received, 1)[0]))
+	assertNoMore(t, received)
+}
+
+// Dates, times and exact numbers are sent as text that can be read.
+func TestLookupAndSendColumnTypes(t *testing.T) {
+	cases := []struct {
+		column field
+		value  any
+		want   string
+	}{
+		{field{Type: "DATE"}, "2026-12-25", `"2026-12-25"`},
+		{field{Type: "TIME"}, "10:20:30.5", `"10:20:30.500000000"`},
+		{field{Type: "DATETIME"}, "2026-12-25T10:20:30", `"2026-12-25T10:20:30"`},
+		{field{Type: "NUMERIC"}, "12.5", `"12.5"`},
+		{field{Type: "NUMERIC"}, "-1200", `"-1200"`},
+		{field{Type: "NUMERIC"}, "0", `"0"`},
+		{field{Type: "NUMERIC"}, "0.000000001", `"0.000000001"`},
+		{field{Type: "BIGNUMERIC"}, "99999999999999999999999999999.00000000000000000000000000000000000001",
+			`"99999999999999999999999999999.00000000000000000000000000000000000001"`},
+		{field{Type: "INTERVAL"}, "1-2 3 4:5:6", `"1-2 3 4:5:6"`},
+		{field{Type: "RANGE", RangeElementType: map[string]string{"type": "DATE"}}, "[2026-12-24, 2026-12-25)",
+			`{"start":"2026-12-24","end":"2026-12-25"}`},
+		{field{Type: "RANGE", RangeElementType: map[string]string{"type": "DATE"}}, "[2026-12-24, UNBOUNDED)",
+			`{"start":"2026-12-24","end":null}`},
+		{field{Type: "DATE"}, nil, `null`},
+		{field{Type: "NUMERIC"}, nil, `null`},
+	}
+	f := &fakeBigQuery{}
+	row, want := []any{}, []string{}
+	for i, tc := range cases {
+		tc.column.Name = fmt.Sprintf("c%02d_%s", i, tc.column.Type)
+		f.querySchema = append(f.querySchema, tc.column)
+		row = append(row, tc.value)
+		want = append(want, fmt.Sprintf("%q:%s", tc.column.Name, tc.want))
+	}
+	f.rows = [][]any{row}
+	a, received := newTestAdapter(t, f)
+
+	require.NoError(t, a.lookupAndSend(context.Background()))
+	require.JSONEq(t, "{"+strings.Join(want, ",")+"}", payloadJSON(t, receiveN(t, received, 1)[0]))
 }
 
 func TestLookupAndSendNoRows(t *testing.T) {
-	f := &fakeBigQuery{tableSchema: eventsSchema, querySchema: eventsSchema}
+	f := &fakeBigQuery{querySchema: eventsSchema}
 	a, received := newTestAdapter(t, f)
 
 	require.NoError(t, a.lookupAndSend(context.Background()))
@@ -275,29 +403,11 @@ func TestLookupAndSendNoRows(t *testing.T) {
 // A failed query is returned (the adapter reports it and stops) and nothing
 // is shipped.
 func TestLookupAndSendQueryError(t *testing.T) {
-	f := &fakeBigQuery{tableSchema: eventsSchema, querySchema: eventsSchema, queryStatus: http.StatusBadRequest}
+	f := &fakeBigQuery{querySchema: eventsSchema, queryStatus: http.StatusBadRequest}
 	a, received := newTestAdapter(t, f)
 
 	err := a.lookupAndSend(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Syntax error")
-	assertNoMore(t, received)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	require.Empty(t, f.tableGets, "no table lookup after a failed query")
-}
-
-func TestLookupAndSendTableMetadataError(t *testing.T) {
-	f := &fakeBigQuery{
-		tableSchema: eventsSchema,
-		querySchema: eventsSchema,
-		rows:        [][]string{{"1", "alice", "true", "0.5"}},
-		tableStatus: http.StatusNotFound,
-	}
-	a, received := newTestAdapter(t, f)
-
-	err := a.lookupAndSend(context.Background())
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "Not found")
 	assertNoMore(t, received)
 }

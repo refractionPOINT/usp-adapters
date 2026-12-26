@@ -30,6 +30,30 @@ type configStarter struct {
 	set        *adapterSet
 	newWatcher newConfWatcherFunc
 	run        runAdapterFunc
+	// hideConfig leaves out the config of an adapter that is not managed
+	// from LimaCharlie. A cloud-managed one has its own show_config.
+	hideConfig bool
+}
+
+// runUntilStopped starts the adapter of every config, calls onStarted, and
+// runs them until stop is closed or one of them stops on its own. It closes
+// them all before it returns. The error is that of an adapter that did not
+// start.
+func (s *configStarter) runUntilStopped(cliMethod string, configs []*Configuration, stop <-chan struct{}, onStarted func()) error {
+	for _, config := range configs {
+		if err := s.startConfig(cliMethod, config); err != nil {
+			_ = s.set.closeAll() // logs its errors
+			return err
+		}
+	}
+	onStarted()
+	select {
+	case <-stop:
+	case <-s.set.chStopped:
+		log("client stopped")
+	}
+	_ = s.set.closeAll()
+	return nil
 }
 
 // startConfig starts the adapter of one config. cliMethod is the adapter
@@ -43,7 +67,7 @@ type configStarter struct {
 // with the result, and the updates are watched in the background.
 func (s *configStarter) startConfig(cliMethod string, config *Configuration) error {
 	adapterMethod := cliMethod
-	showConfig := true
+	showConfig := !s.hideConfig
 	var watcher confWatcher
 	var localConfig []byte
 	if config.Cloud.ConfGUID != "" && config.Cloud.OID != "" {

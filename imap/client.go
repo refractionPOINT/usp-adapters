@@ -26,6 +26,11 @@ var (
 	ErrTimeout = errors.New("timeout")
 )
 
+// artifactUploader is a *limacharlie.Organization outside of tests.
+type artifactUploader interface {
+	UploadArtifact(data io.Reader, size int64, hint string, source string, artifactId string, originalPath string, nDaysRetention int, ingestionKey string) error
+}
+
 type IMAPAdapter struct {
 	conf      ImapConfig
 	uspClient *uspclient.Client
@@ -34,7 +39,7 @@ type IMAPAdapter struct {
 	chStop     chan struct{}
 	chStopped  chan struct{}
 
-	artifactUploader *limacharlie.Organization
+	artifactUploader artifactUploader
 	wgArtifacts      sync.WaitGroup
 
 	ctx context.Context
@@ -340,105 +345,109 @@ func (a *IMAPAdapter) messageToJSON(message *imap.Message) (*protocol.DataMessag
 	// For INCLUDE ATTACHMENT, use the "" body part.
 	// For WITHOUT, use the "TEXT" body part.
 	body := ""
-	if a.conf.MaxBodySize == 0 || len(message.Body) <= a.conf.MaxBodySize {
-		for bpn, bp := range message.Body {
-			// We only want the "" body part.
-			if bpn.Specifier != "" {
-				continue
-			}
-			fullBody, err := io.ReadAll(bp)
-			if err != nil {
-				return nil, fmt.Errorf("ReadAll(): %v", err)
-			}
-			if a.conf.IncludeAttachments && a.conf.AttachmentIngestKey != "" && (a.conf.MaxBodySize == 0 || len(message.Body) <= a.conf.MaxBodySize) {
-				mr, err := mail.CreateReader(bytes.NewReader(fullBody))
-				if err != nil {
-					return nil, fmt.Errorf("CreateReader(): %v", err)
-				}
-				for {
-					part, err := mr.NextPart()
-					if err == io.EOF {
-						break
-					} else if err != nil {
-						mr.Close()
-						return nil, fmt.Errorf("NextPart(): %v", err)
-					}
-					isAttachment := false
-					attachmentName := ""
-					if ah, ok := part.Header.(*mail.InlineHeader); ok {
-						for k, v := range ah.Map() {
-							if strings.ToLower(k) == "content-type" {
-								for _, vv := range v {
-									if !strings.Contains(strings.ToLower(vv), "text/html") && !strings.Contains(strings.ToLower(vv), "text/plain") {
-										isAttachment = true
-										break
-									}
-								}
-							} else if strings.ToLower(k) == "content-disposition" {
-								// Try to get the attachment name from the content-disposition header.
-								for _, vv := range v {
-									vv = strings.ToLower(vv)
-									// Get the index of filename= to extract the attachment name.
-									if strings.Contains(vv, "filename=") {
-										attachmentName = strings.Trim(vv[strings.Index(vv, "filename=")+9:], "\"")
-										break
-									}
-								}
-							}
-						}
-					} else if ah, ok := part.Header.(*mail.AttachmentHeader); ok {
-						for k, v := range ah.Map() {
-							if strings.ToLower(k) == "content-type" {
-								for _, vv := range v {
-									if !strings.Contains(strings.ToLower(vv), "text/html") && !strings.Contains(strings.ToLower(vv), "text/plain") {
-										isAttachment = true
-										break
-									}
-								}
-							} else if strings.ToLower(k) == "content-disposition" {
-								// Try to get the attachment name from the content-disposition header.
-								for _, vv := range v {
-									vv = strings.ToLower(vv)
-									// Get the index of filename= to extract the attachment name.
-									if strings.Contains(vv, "filename=") {
-										attachmentName = strings.Trim(vv[strings.Index(vv, "filename=")+9:], "\"")
-										break
-									}
-								}
-							}
-						}
-					}
-					if !isAttachment {
-						continue
-					}
-					body, err := io.ReadAll(part.Body)
-					if err != nil {
-						mr.Close()
-						return nil, fmt.Errorf("ReadAll(): %v", err)
-					}
-					// Upload the attachment as an artifact to LC.
-					a.wgArtifacts.Add(1)
-					go func() {
-						defer a.wgArtifacts.Done()
-
-						a.conf.ClientOptions.DebugLog(fmt.Sprintf("Uploading attachment: %s", attachmentName))
-						defer a.conf.ClientOptions.DebugLog(fmt.Sprintf("Uploaded attachment: %s", attachmentName))
-
-						// Hash the attachment with sha256 and use it as the artifact id.
-						hash := sha256.Sum256(body)
-						artifactID := hex.EncodeToString(hash[:])
-						// Upload the attachment.
-						if err := a.artifactUploader.UploadArtifact(bytes.NewBuffer(body), int64(len(body)), "attachment", a.conf.ClientOptions.Hostname, artifactID, attachmentName, a.conf.AttachmentRetentionDays, a.conf.AttachmentIngestKey); err != nil {
-							mr.Close()
-							a.conf.ClientOptions.OnError(fmt.Errorf("CreateArtifactFromBytes(): %v", err))
-						}
-					}()
-				}
-				mr.Close()
-			}
-
-			body = string(fullBody)
+	for bpn, bp := range message.Body {
+		// We only want the "" body part.
+		if bpn.Specifier != "" {
+			continue
 		}
+		fullBody, err := io.ReadAll(bp)
+		if err != nil {
+			return nil, fmt.Errorf("ReadAll(): %v", err)
+		}
+		if a.conf.IncludeAttachments && a.conf.AttachmentIngestKey != "" {
+			mr, err := mail.CreateReader(bytes.NewReader(fullBody))
+			if err != nil {
+				return nil, fmt.Errorf("CreateReader(): %v", err)
+			}
+			for {
+				part, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				} else if err != nil {
+					mr.Close()
+					return nil, fmt.Errorf("NextPart(): %v", err)
+				}
+				isAttachment := false
+				attachmentName := ""
+				if ah, ok := part.Header.(*mail.InlineHeader); ok {
+					for k, v := range ah.Map() {
+						if strings.ToLower(k) == "content-type" {
+							for _, vv := range v {
+								if !strings.Contains(strings.ToLower(vv), "text/html") && !strings.Contains(strings.ToLower(vv), "text/plain") {
+									isAttachment = true
+									break
+								}
+							}
+						} else if strings.ToLower(k) == "content-disposition" {
+							// Try to get the attachment name from the content-disposition header.
+							for _, vv := range v {
+								vv = strings.ToLower(vv)
+								// Get the index of filename= to extract the attachment name.
+								if strings.Contains(vv, "filename=") {
+									attachmentName = strings.Trim(vv[strings.Index(vv, "filename=")+9:], "\"")
+									break
+								}
+							}
+						}
+					}
+				} else if ah, ok := part.Header.(*mail.AttachmentHeader); ok {
+					for k, v := range ah.Map() {
+						if strings.ToLower(k) == "content-type" {
+							for _, vv := range v {
+								if !strings.Contains(strings.ToLower(vv), "text/html") && !strings.Contains(strings.ToLower(vv), "text/plain") {
+									isAttachment = true
+									break
+								}
+							}
+						} else if strings.ToLower(k) == "content-disposition" {
+							// Try to get the attachment name from the content-disposition header.
+							for _, vv := range v {
+								vv = strings.ToLower(vv)
+								// Get the index of filename= to extract the attachment name.
+								if strings.Contains(vv, "filename=") {
+									attachmentName = strings.Trim(vv[strings.Index(vv, "filename=")+9:], "\"")
+									break
+								}
+							}
+						}
+					}
+				}
+				if !isAttachment {
+					continue
+				}
+				body, err := io.ReadAll(part.Body)
+				if err != nil {
+					mr.Close()
+					return nil, fmt.Errorf("ReadAll(): %v", err)
+				}
+				// The limit is only on what is uploaded as an artifact:
+				// the message itself is always sent whole.
+				if a.conf.MaxBodySize > 0 && len(body) > a.conf.MaxBodySize {
+					a.conf.ClientOptions.OnWarning(fmt.Sprintf("an attachment of message UID %d is not uploaded as an artifact: its size of %d bytes is over max_body_size (%d)", message.Uid, len(body), a.conf.MaxBodySize))
+					continue
+				}
+				// Upload the attachment as an artifact to LC.
+				a.wgArtifacts.Add(1)
+				go func() {
+					defer a.wgArtifacts.Done()
+
+					a.conf.ClientOptions.DebugLog(fmt.Sprintf("Uploading attachment: %s", attachmentName))
+					defer a.conf.ClientOptions.DebugLog(fmt.Sprintf("Uploaded attachment: %s", attachmentName))
+
+					// Hash the attachment with sha256 and use it as the artifact id.
+					hash := sha256.Sum256(body)
+					artifactID := hex.EncodeToString(hash[:])
+					// Upload the attachment.
+					if err := a.artifactUploader.UploadArtifact(bytes.NewBuffer(body), int64(len(body)), "attachment", a.conf.ClientOptions.Hostname, artifactID, attachmentName, a.conf.AttachmentRetentionDays, a.conf.AttachmentIngestKey); err != nil {
+						mr.Close()
+						a.conf.ClientOptions.OnError(fmt.Errorf("CreateArtifactFromBytes(): %v", err))
+					}
+				}()
+			}
+			mr.Close()
+		}
+
+		body = string(fullBody)
 	}
 	msg := &protocol.DataMessage{
 		TextPayload: body,
