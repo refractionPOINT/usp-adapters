@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -98,6 +99,10 @@ type tailInfo struct {
 	// handler was done, as for a file that waits for its turn with
 	// serialize_files.
 	cutShort bool
+	// readSum is the checksum of what was read (see contentSum), taken when
+	// a no_follow tail reached the end of the file. Valid once handlerDone
+	// is closed.
+	readSum []byte
 	// processedAsParquet marks entries created by the Parquet decode path.
 	// These have no tail goroutine — the file was read once, decoded, and
 	// emitted as JSON lines — so the poll loop must skip tail/inactivity
@@ -316,13 +321,10 @@ func (a *FileAdapter) pollFiles() {
 					if now.Sub(modTime) > a.reactivationThreshold {
 						continue
 					}
-					if a.conf.NoFollow && !info.cutShort && !isReplaced(info, stat) {
-						// The file was read whole. isStaleHandle tells a
-						// change from a file that just became inactive.
-						if a.isStaleHandle(info, stat) {
-							a.reportNotFollowed(path, info)
-						}
-					} else {
+					// With no_follow, a file that was read whole is only read
+					// again when it was replaced. isStaleHandle tells a change
+					// from a file that just became inactive.
+					if !a.conf.NoFollow || info.cutShort || (a.isStaleHandle(info, stat) && a.mustReread(path, info, stat)) {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[REACTIVATION] File reactivated: %s | inode=%d | restarting from beginning | mtime=%s",
 							path, currentInode, modTime.Format(time.RFC3339)))
 
@@ -378,9 +380,7 @@ func (a *FileAdapter) pollFiles() {
 					}
 
 					if !info.isInactive && a.isStaleHandle(info, stat) {
-						if a.conf.NoFollow && !isReplaced(info, stat) {
-							a.reportNotFollowed(path, info)
-						} else {
+						if !a.conf.NoFollow || a.mustReread(path, info, stat) {
 							a.releaseStale(path, info)
 						}
 					}
@@ -545,6 +545,10 @@ func (a *FileAdapter) startTail(info *tailInfo, t *tail.Tail, startOffset int64)
 		defer a.wg.Done()
 		defer close(done)
 		a.handleInput(t, info)
+		if a.conf.NoFollow {
+			// Without a sum the file counts as replaced once it changes.
+			info.readSum, _ = contentSum(t.Filename, info.resumeOffset.Load())
+		}
 	}()
 }
 
@@ -603,14 +607,54 @@ func handlerEnded(info *tailInfo) bool {
 	}
 }
 
-// reportNotFollowed says, once per file, that a file grew after it was read
-// and that no_follow leaves the additions out. Callers hold a.mu.
-func (a *FileAdapter) reportNotFollowed(path string, info *tailInfo) {
-	if info.notFollowed || !handlerEnded(info) {
-		return
+// contentSumEdge is how much of each end of the file contentSum reads.
+const contentSumEdge = 4096
+
+// contentSum identifies the first size bytes of a file by the start and the
+// end of them: an addition to the file leaves it as it is, and a file that was
+// written anew almost never does.
+func contentSum(path string, size int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
 	}
-	info.notFollowed = true
-	a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed after it was read: additions are not sent because no_follow is set", path))
+	defer f.Close()
+	h := sha256.New()
+	head := min(size, contentSumEdge)
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, head)); err != nil {
+		return nil, err
+	}
+	end := max(head, size-contentSumEdge)
+	if _, err := io.Copy(h, io.NewSectionReader(f, end, size-end)); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+// mustReread reports whether a no_follow file that changed has to be read
+// again from its start: when it was replaced or written anew, and not when it
+// was only added to. Additions are reported, once per file. Callers hold a.mu.
+func (a *FileAdapter) mustReread(path string, info *tailInfo, stat os.FileInfo) bool {
+	if isReplaced(info, stat) {
+		return true
+	}
+	if !handlerEnded(info) {
+		return false // still reading the file
+	}
+	sum, err := contentSum(path, info.resumeOffset.Load())
+	if err != nil {
+		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed and cannot be read, will retry: %v", path, err))
+		info.seenModTime = time.Unix(0, 0) // a change at the next poll too
+		return false
+	}
+	if !bytes.Equal(sum, info.readSum) {
+		return true
+	}
+	if !info.notFollowed {
+		info.notFollowed = true
+		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed after it was read: additions are not sent because no_follow is set", path))
+	}
+	return false
 }
 
 // staleCooldown is how long a stale file is left with no handle open before

@@ -1055,6 +1055,32 @@ func TestNoFollow(t *testing.T) {
 			want: []string{"line 1", "line 2", "new"},
 		},
 		{
+			name:    "rewritten longer",
+			content: "line 1\nline 2\n",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
+			},
+			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+		},
+		{
+			name:                "rewritten longer when inactive",
+			inactivityThreshold: 1,
+			content:             "line 1\nline 2\n",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
+			},
+			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+		},
+		{
+			name:    "additions to a file longer than what identifies it",
+			content: "line 1\nline 2\n" + strings.Repeat("\n", 3*contentSumEdge),
+			change: func(t *testing.T, path string) {
+				require.NoError(t, appendToFile(path, "line 3\n"))
+			},
+			want:        []string{"line 1", "line 2"},
+			wantWarning: true,
+		},
+		{
 			name:    "replaced by a longer file",
 			content: "line 1\nline 2\n",
 			change: func(t *testing.T, path string) {

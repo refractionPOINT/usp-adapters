@@ -237,11 +237,19 @@ func TestRunUntilStoppedRunsCloudManagedConfigUntilStop(t *testing.T) {
 
 func TestRunUntilStoppedReturnsWhenAnAdapterStops(t *testing.T) {
 	starter, rec, _ := newTestConfigStarter(t, nil)
-	err := starter.runUntilStopped("syslog", []*Configuration{{}, {}}, make(chan struct{}), func() {
-		rec.adapters[1].stop()
-	})
-	if err != nil {
-		t.Fatal(err)
+	done := make(chan error, 1)
+	go func() {
+		done <- starter.runUntilStopped("syslog", []*Configuration{{}, {}}, make(chan struct{}), func() {
+			rec.adapters[1].stop()
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(failAfter):
+		t.Fatal("still running")
 	}
 	if rec.adapters[0].closes() != 1 {
 		t.Error("the other adapter was left running")

@@ -52,14 +52,8 @@ func (bq *BigQueryConfig) Validate() error {
 	if bq.SqlQuery == "" {
 		return errors.New("missing sql query")
 	}
-	interval, err := bq.queryInterval()
-	if err != nil {
-		return err
-	}
-	if interval <= 0 && !bq.IsOneTimeLoad {
-		return errors.New("query_interval must be longer than 0")
-	}
-	return nil
+	_, err := bq.queryInterval()
+	return err
 }
 
 // queryInterval is the time to wait between two runs of the query. A one-time
@@ -74,6 +68,9 @@ func (bq *BigQueryConfig) queryInterval() (time.Duration, error) {
 	d, err := time.ParseDuration(bq.QueryInterval)
 	if err != nil {
 		return 0, fmt.Errorf("invalid query_interval, use a duration such as 30s, 15m or 1h: %w", err)
+	}
+	if d <= 0 && !bq.IsOneTimeLoad {
+		return 0, errors.New("query_interval must be longer than 0")
 	}
 	return d, nil
 }

@@ -439,7 +439,6 @@ func (a *IMAPAdapter) messageToJSON(message *imap.Message) (*protocol.DataMessag
 					artifactID := hex.EncodeToString(hash[:])
 					// Upload the attachment.
 					if err := a.artifactUploader.UploadArtifact(bytes.NewBuffer(body), int64(len(body)), "attachment", a.conf.ClientOptions.Hostname, artifactID, attachmentName, a.conf.AttachmentRetentionDays, a.conf.AttachmentIngestKey); err != nil {
-						mr.Close()
 						a.conf.ClientOptions.OnError(fmt.Errorf("CreateArtifactFromBytes(): %v", err))
 					}
 				}()

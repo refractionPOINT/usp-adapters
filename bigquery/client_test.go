@@ -95,6 +95,7 @@ func TestNewBigQueryAdapterRejectsBadInterval(t *testing.T) {
 	for interval, wantErr := range map[string]string{
 		"":             "missing query_interval",
 		"five minutes": "invalid query_interval",
+		"0s":           "query_interval must be longer than 0",
 	} {
 		c := validConfig()
 		c.QueryInterval = interval
