@@ -86,10 +86,6 @@ type tailInfo struct {
 	// notFollowed is set once the additions that no_follow leaves out have
 	// been reported.
 	notFollowed bool
-	// cutShort is set when the tail was stopped for inactivity before its
-	// handler was done, as for a file that waits for its turn with
-	// serialize_files.
-	cutShort bool
 	// checkedStat is the file as it was when mustReread last looked at its
 	// content, or before that when the tail opened it.
 	checkedStat os.FileInfo
@@ -141,7 +137,9 @@ func (r *tailRun) ended() bool {
 	}
 }
 
-// readContentEdge is how much of each end of what was read readContent keeps.
+// readContentEdge is how much of the start of what was read readContent keeps,
+// and at least how much of the end: up to twice as much, so that the end is not
+// moved for every line.
 const readContentEdge = 4096
 
 // readContent identifies the first bytes of a file, up to end, by their start
@@ -154,24 +152,25 @@ type readContent struct {
 	unknown bool
 }
 
-func (c *readContent) add(b []byte) {
-	c.end += int64(len(b))
+func (c *readContent) add(s string) {
+	c.end += int64(len(s))
 	if n := readContentEdge - len(c.head); n > 0 {
-		c.head = append(c.head, b[:min(n, len(b))]...)
+		c.head = append(c.head, s[:min(n, len(s))]...)
 	}
-	b = b[max(0, len(b)-readContentEdge):]
-	if extra := len(c.tail) + len(b) - readContentEdge; extra > 0 {
-		c.tail = append(c.tail[:0], c.tail[extra:]...)
+	s = s[max(0, len(s)-readContentEdge):]
+	if len(c.tail)+len(s) > 2*readContentEdge {
+		keep := readContentEdge - len(s)
+		c.tail = append(c.tail[:0], c.tail[len(c.tail)-keep:]...)
 	}
-	c.tail = append(c.tail, b...)
+	c.tail = append(c.tail, s...)
 }
 
 // addLine adds a line as the tail delivers it: without its newline, which the
 // last line of a file may not have.
 func (c *readContent) addLine(line *tail.Line) {
-	c.add([]byte(line.Text))
+	c.add(line.Text)
 	if line.SeekInfo.Offset > c.end {
-		c.add([]byte{'\n'})
+		c.add("\n")
 	}
 }
 
@@ -423,7 +422,7 @@ func (a *FileAdapter) pollFiles() {
 					}
 					// With no_follow, a file that was read whole is only read
 					// again when it was replaced.
-					if !a.conf.NoFollow || info.cutShort || a.mustReread(path, info, stat) {
+					if !a.conf.NoFollow || a.mustReread(path, info, stat) {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[REACTIVATION] File reactivated: %s | inode=%d | restarting from beginning | mtime=%s",
 							path, currentInode, modTime.Format(time.RFC3339)))
 
@@ -438,7 +437,6 @@ func (a *FileAdapter) pollFiles() {
 							path, !a.conf.NoFollow, !a.conf.NoFollow, a.conf.Poll))
 
 						info.isInactive = false
-						info.cutShort = false
 						info.notFollowed = false
 						info.lastActive = modTime
 						info.inode = currentInode // Update to current inode
@@ -454,7 +452,11 @@ func (a *FileAdapter) pollFiles() {
 					timeSinceModTime := now.Sub(modTime)
 					timeSinceLastData := now.Sub(time.Unix(lastData, 0))
 
-					if a.inactivityThreshold > 0 && timeSinceModTime > a.inactivityThreshold && timeSinceLastData > a.inactivityThreshold {
+					// With no_follow, a tail stops by itself at the end of the file.
+					// Until then the file is still being read, or waits for its turn
+					// with serialize_files.
+					canStop := !a.conf.NoFollow || info.run.ended()
+					if canStop && a.inactivityThreshold > 0 && timeSinceModTime > a.inactivityThreshold && timeSinceLastData > a.inactivityThreshold {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[INACTIVITY] File inactive: %s | timeSinceMtime=%s timeSinceData=%s | threshold=%s",
 							path, timeSinceModTime, timeSinceLastData, a.inactivityThreshold))
 
@@ -462,7 +464,6 @@ func (a *FileAdapter) pollFiles() {
 						// Reactivation will start from offset 0, which is safe even if we miss some data
 						a.conf.ClientOptions.DebugLog(fmt.Sprintf("[INACTIVITY] Stopping tail for %s (will restart from beginning if reactivated)", path))
 
-						info.cutShort = !info.run.ended()
 						err := info.tail.Stop()
 						if err != nil {
 							a.conf.ClientOptions.OnError(fmt.Errorf("error stopping tail: %v", err))
@@ -720,6 +721,10 @@ func (a *FileAdapter) mustReread(path string, info *tailInfo, stat os.FileInfo) 
 	}
 	if stat.Size() == info.checkedStat.Size() && stat.ModTime().Equal(info.checkedStat.ModTime()) {
 		return false
+	}
+	if info.run.content.end == 0 {
+		// Nothing was read, as for a file found before its writer wrote to it.
+		return stat.Size() > 0
 	}
 	same, err := info.run.content.isStartOf(path)
 	if err != nil {
