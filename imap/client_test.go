@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/backend/memory"
 	"github.com/emersion/go-imap/client"
 	"github.com/emersion/go-imap/server"
@@ -219,6 +221,89 @@ func TestImapAdapterFromZeroShipsWholeMailbox(t *testing.T) {
 	assertNothingShipped(t, received, 500*time.Millisecond)
 
 	closeAdapter(t, a, stopped)
+}
+
+type fakeUploader struct {
+	mu       sync.Mutex
+	uploaded map[string]string // name -> content
+}
+
+func (u *fakeUploader) UploadArtifact(data io.Reader, size int64, hint string, source string, artifactId string, originalPath string, nDaysRetention int, ingestionKey string) error {
+	content, err := io.ReadAll(data)
+	if err != nil {
+		return err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.uploaded[originalPath] = string(content)
+	return nil
+}
+
+// max_body_size limits, in bytes, the attachments uploaded as artifacts. The
+// message is always sent whole.
+func TestMaxBodySize(t *testing.T) {
+	attachment := func(name string, size int) string {
+		return "--sep\r\n" +
+			"Content-Type: application/octet-stream\r\n" +
+			"Content-Disposition: attachment; filename=\"" + name + "\"\r\n" +
+			"\r\n" +
+			strings.Repeat("a", size) + "\r\n"
+	}
+	raw := "From: alerts@example.com\r\n" +
+		"Subject: report\r\n" +
+		"Content-Type: multipart/mixed; boundary=sep\r\n" +
+		"\r\n" +
+		"--sep\r\nContent-Type: text/plain\r\n\r\nSee the attachments.\r\n" +
+		attachment("small.bin", 100) +
+		attachment("big.bin", 101) +
+		"--sep--\r\n"
+
+	cases := []struct {
+		name         string
+		maxBodySize  int
+		ingestKey    string
+		wantUploaded []string
+		wantWarnings int
+	}{
+		{"no limit", 0, "key", []string{"big.bin", "small.bin"}, 0},
+		{"one attachment over the limit", 100, "key", []string{"small.bin"}, 1},
+		{"a limit of one byte", 1, "key", nil, 2},
+		{"a limit without artifacts", 1, "", nil, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var warnings []string
+			uploader := &fakeUploader{uploaded: map[string]string{}}
+			a := &IMAPAdapter{
+				conf: ImapConfig{
+					ClientOptions: uspclient.ClientOptions{
+						DebugLog:  func(string) {},
+						OnWarning: func(msg string) { warnings = append(warnings, msg) },
+						OnError:   func(err error) { t.Error(err) },
+					},
+					IncludeAttachments:  true,
+					AttachmentIngestKey: tc.ingestKey,
+					MaxBodySize:         tc.maxBodySize,
+				},
+				artifactUploader: uploader,
+			}
+
+			msg, err := a.messageToJSON(&imap.Message{
+				Uid:  7,
+				Body: map[*imap.BodySectionName]imap.Literal{{}: bytes.NewBufferString(raw)},
+			})
+			require.NoError(t, err)
+			a.wgArtifacts.Wait()
+
+			require.Equal(t, raw, msg.TextPayload)
+			require.Len(t, warnings, tc.wantWarnings)
+			var uploaded []string
+			for name := range uploader.uploaded {
+				uploaded = append(uploaded, name)
+			}
+			require.ElementsMatch(t, tc.wantUploaded, uploaded)
+		})
+	}
 }
 
 // After the initial pass the adapter keeps polling (every 10 s) and ships

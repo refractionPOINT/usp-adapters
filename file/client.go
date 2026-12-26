@@ -68,16 +68,8 @@ type tailInfo struct {
 	openStat   os.FileInfo  // the file as it was when the current tail opened it (see pinFileID)
 	linesRead  atomic.Int64 // Counter for health monitoring
 	bytesRead  atomic.Int64 // Counter for health monitoring
-	// resumeOffset is the byte offset just past the last line (in
-	// multi-line JSON mode, the last complete object) handed to
-	// handleLine: where a replacement tail must start so that nothing is
-	// skipped or shipped twice. tail.Tell() is not usable for this, since
-	// with CompleteLines it already counts a partial line the tail is
-	// holding back.
-	resumeOffset atomic.Int64
-	// handlerDone is closed when the handleInput goroutine reading the
-	// current tail returns, i.e. once resumeOffset can no longer move.
-	handlerDone chan struct{}
+	// run is the reading of the file by the current tail (guarded by a.mu).
+	run *tailRun
 	// Stale-handle detection, owned by the poll loop (guarded by a.mu):
 	// the file's mtime, size and our resumeOffset as of the previous poll.
 	seenModTime time.Time
@@ -91,6 +83,16 @@ type tailInfo struct {
 	released     bool
 	releasedAt   time.Time
 	staleReopens int
+	// notFollowed is set once the additions that no_follow leaves out have
+	// been reported.
+	notFollowed bool
+	// cutShort is set when the tail was stopped for inactivity before its
+	// handler was done, as for a file that waits for its turn with
+	// serialize_files.
+	cutShort bool
+	// checkedStat is the file as it was when mustReread last looked at its
+	// content, or before that when the tail opened it.
+	checkedStat os.FileInfo
 	// processedAsParquet marks entries created by the Parquet decode path.
 	// These have no tail goroutine — the file was read once, decoded, and
 	// emitted as JSON lines — so the poll loop must skip tail/inactivity
@@ -108,6 +110,116 @@ type tailInfo struct {
 	// when processedAsParquet is true.
 	parquetSize    int64
 	parquetModTime time.Time
+}
+
+// tailRun is what one tail read. A new tail gets a new run, so a handler that
+// is still busy with the previous one cannot change it.
+type tailRun struct {
+	// resumeOffset is the byte offset just past the last line (in
+	// multi-line JSON mode, the last complete object) handed to
+	// handleLine: where a replacement tail must start so that nothing is
+	// skipped or shipped twice. tail.Tell() is not usable for this, since
+	// with CompleteLines it already counts a partial line the tail is
+	// holding back.
+	resumeOffset atomic.Int64
+	// content is what the tail delivered, kept with no_follow only. It
+	// belongs to the handler until done is closed.
+	content readContent
+	// done is closed when the handleInput goroutine reading the tail
+	// returns, i.e. once the fields above can no longer change.
+	done chan struct{}
+}
+
+// ended reports whether the handler of the run is done: with no_follow, the
+// file was read to its end.
+func (r *tailRun) ended() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// readContentEdge is how much of each end of what was read readContent keeps.
+const readContentEdge = 4096
+
+// readContent identifies the first bytes of a file, up to end, by their start
+// and their end. An addition to the file leaves them as they are, and a file
+// that was written anew almost never does.
+type readContent struct {
+	head, tail []byte
+	end        int64
+	// unknown is set when a part of it could not be read.
+	unknown bool
+}
+
+func (c *readContent) add(b []byte) {
+	c.end += int64(len(b))
+	if n := readContentEdge - len(c.head); n > 0 {
+		c.head = append(c.head, b[:min(n, len(b))]...)
+	}
+	b = b[max(0, len(b)-readContentEdge):]
+	if extra := len(c.tail) + len(b) - readContentEdge; extra > 0 {
+		c.tail = append(c.tail[:0], c.tail[extra:]...)
+	}
+	c.tail = append(c.tail, b...)
+}
+
+// addLine adds a line as the tail delivers it: without its newline, which the
+// last line of a file may not have.
+func (c *readContent) addLine(line *tail.Line) {
+	c.add([]byte(line.Text))
+	if line.SeekInfo.Offset > c.end {
+		c.add([]byte{'\n'})
+	}
+}
+
+// addFile adds the first size bytes of the file, which the tail skips.
+func (c *readContent) addFile(path string, size int64) (err error) {
+	defer func() { c.unknown = err != nil }()
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	c.head = make([]byte, min(size, readContentEdge))
+	if _, err := f.ReadAt(c.head, 0); err != nil {
+		return err
+	}
+	c.tail = make([]byte, len(c.head))
+	if _, err := f.ReadAt(c.tail, size-int64(len(c.tail))); err != nil {
+		return err
+	}
+	c.end = size
+	return nil
+}
+
+// isStartOf reports whether the file still starts with this content.
+func (c *readContent) isStartOf(path string) (bool, error) {
+	if c.unknown {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	for _, part := range []struct {
+		want   []byte
+		offset int64
+	}{{c.head, 0}, {c.tail, c.end - int64(len(c.tail))}} {
+		got := make([]byte, len(part.want))
+		if _, err := f.ReadAt(got, part.offset); err == io.EOF {
+			return false, nil // shorter
+		} else if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(got, part.want) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 type FileAdapter struct {
@@ -132,6 +244,8 @@ type FileAdapter struct {
 	// staleCooldownOverride replaces staleHandleCooldown when non-zero, so
 	// tests need not wait it out.
 	staleCooldownOverride time.Duration
+	// pollingInterval replaces defaultPollingInterval when non-zero (tests).
+	pollingInterval time.Duration
 }
 
 func (c *FileConfig) Validate() error {
@@ -211,6 +325,11 @@ func (a *FileAdapter) pollFiles() {
 		if a.ctx.Err() != nil {
 			a.conf.ClientOptions.DebugLog("[POLL] context cancelled, exiting poll loop")
 			return
+		}
+
+		pollingInterval := a.pollingInterval
+		if pollingInterval == 0 {
+			pollingInterval = defaultPollingInterval
 		}
 
 		pollCycle++
@@ -299,7 +418,12 @@ func (a *FileAdapter) pollFiles() {
 				}
 				if info.isInactive {
 					// validate if an inactive file has been modified recently and we need to tail it
-					if now.Sub(modTime) <= a.reactivationThreshold {
+					if now.Sub(modTime) > a.reactivationThreshold {
+						continue
+					}
+					// With no_follow, a file that was read whole is only read
+					// again when it was replaced.
+					if !a.conf.NoFollow || info.cutShort || a.mustReread(path, info, stat) {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[REACTIVATION] File reactivated: %s | inode=%d | restarting from beginning | mtime=%s",
 							path, currentInode, modTime.Format(time.RFC3339)))
 
@@ -314,6 +438,8 @@ func (a *FileAdapter) pollFiles() {
 							path, !a.conf.NoFollow, !a.conf.NoFollow, a.conf.Poll))
 
 						info.isInactive = false
+						info.cutShort = false
+						info.notFollowed = false
 						info.lastActive = modTime
 						info.inode = currentInode // Update to current inode
 						info.openStat = pinFileID(stat)
@@ -336,6 +462,7 @@ func (a *FileAdapter) pollFiles() {
 						// Reactivation will start from offset 0, which is safe even if we miss some data
 						a.conf.ClientOptions.DebugLog(fmt.Sprintf("[INACTIVITY] Stopping tail for %s (will restart from beginning if reactivated)", path))
 
+						info.cutShort = !info.run.ended()
 						err := info.tail.Stop()
 						if err != nil {
 							a.conf.ClientOptions.OnError(fmt.Errorf("error stopping tail: %v", err))
@@ -351,7 +478,14 @@ func (a *FileAdapter) pollFiles() {
 							timeSinceLastData, path, info.linesRead.Load(), info.bytesRead.Load()))
 					}
 
-					if !info.isInactive && a.isStaleHandle(info, stat) {
+					if info.isInactive {
+						continue
+					}
+					if a.conf.NoFollow {
+						if a.mustReread(path, info, stat) {
+							a.releaseStale(path, info)
+						}
+					} else if a.isStaleHandle(info, stat) {
 						a.releaseStale(path, info)
 					}
 				}
@@ -445,6 +579,10 @@ func (a *FileAdapter) pollFiles() {
 				if a.conf.Backfill || !isFirstRun {
 					location = &tail.SeekInfo{Offset: 0, Whence: io.SeekStart}
 					startMode = "START"
+				} else if a.conf.NoFollow {
+					// The end as it was in stat, so that what the tail
+					// skips and what it reads are next to each other.
+					location = &tail.SeekInfo{Offset: stat.Size(), Whence: io.SeekStart}
 				}
 
 				a.conf.ClientOptions.DebugLog(fmt.Sprintf("[NEW FILE] Opening: %s | inode=%d | size=%d | mtime=%s | start=%s",
@@ -469,7 +607,7 @@ func (a *FileAdapter) pollFiles() {
 				// A tail opened at the end starts where the file ended
 				// when we looked; one opened at the start, at zero.
 				startOffset := int64(0)
-				if location.Whence == io.SeekEnd {
+				if startMode == "END" {
 					startOffset = stat.Size()
 				}
 				a.startTail(info, t, startOffset)
@@ -481,7 +619,7 @@ func (a *FileAdapter) pollFiles() {
 		// select-on-Done so Close() doesn't have to wait a full poll
 		// interval for the loop to wake up and notice the cancellation.
 		select {
-		case <-time.After(defaultPollingInterval):
+		case <-time.After(pollingInterval):
 		case <-a.ctx.Done():
 			return
 		}
@@ -502,19 +640,26 @@ func (a *FileAdapter) tailConfig(location *tail.SeekInfo) tail.Config {
 }
 
 // startTail makes t the tail behind info and starts the goroutine that
-// ships its lines. startOffset is the byte offset t begins reading at.
+// ships its lines. startOffset is the byte offset t begins reading at, and
+// info.openStat is the file as it was before t opened it.
 // Callers hold a.mu.
 func (a *FileAdapter) startTail(info *tailInfo, t *tail.Tail, startOffset int64) {
+	run := &tailRun{done: make(chan struct{})}
+	run.resumeOffset.Store(startOffset)
+	if a.conf.NoFollow && startOffset > 0 {
+		if err := run.content.addFile(t.Filename, startOffset); err != nil {
+			a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] cannot read the start of %s, it is read whole if it changes: %v", t.Filename, err))
+		}
+	}
 	info.tail = t
-	info.resumeOffset.Store(startOffset)
+	info.run = run
 	info.seenOffset = startOffset
-	done := make(chan struct{})
-	info.handlerDone = done
+	info.checkedStat = info.openStat
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		defer close(done)
-		a.handleInput(t, info)
+		defer close(run.done)
+		a.handleInput(t, info, run)
 	}()
 }
 
@@ -545,7 +690,7 @@ func pinFileID(stat os.FileInfo) os.FileInfo {
 // same offset (a write landing just before the poll, or a partial line).
 // Callers hold a.mu.
 func (a *FileAdapter) isStaleHandle(info *tailInfo, stat os.FileInfo) bool {
-	offset := info.resumeOffset.Load()
+	offset := info.run.resumeOffset.Load()
 	changed := !info.seenModTime.IsZero() &&
 		(!stat.ModTime().Equal(info.seenModTime) || stat.Size() != info.seenSize)
 	stale := changed && offset == info.seenOffset
@@ -553,6 +698,43 @@ func (a *FileAdapter) isStaleHandle(info *tailInfo, stat os.FileInfo) bool {
 	info.seenSize = stat.Size()
 	info.seenOffset = offset
 	return stale
+}
+
+// isReplaced reports whether another file than the one info's tail opened, or
+// a shorter one, now sits at its path: a rotation that inode tracking cannot
+// see, as on Windows, or a rewrite. Callers hold a.mu.
+func isReplaced(info *tailInfo, stat os.FileInfo) bool {
+	return !os.SameFile(info.openStat, stat) || stat.Size() < info.run.resumeOffset.Load()
+}
+
+// mustReread reports whether a no_follow file has to be read again from its
+// start: when it was replaced or written anew since it was opened, and not when
+// it was only added to. Additions are reported, once per file. Callers hold
+// a.mu.
+func (a *FileAdapter) mustReread(path string, info *tailInfo, stat os.FileInfo) bool {
+	if isReplaced(info, stat) {
+		return true
+	}
+	if !info.run.ended() {
+		return false // still reading the file
+	}
+	if stat.Size() == info.checkedStat.Size() && stat.ModTime().Equal(info.checkedStat.ModTime()) {
+		return false
+	}
+	same, err := info.run.content.isStartOf(path)
+	if err != nil {
+		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed and cannot be read, will retry: %v", path, err))
+		return false
+	}
+	if !same {
+		return true
+	}
+	info.checkedStat = stat
+	if !info.notFollowed && stat.Size() > info.run.content.end {
+		info.notFollowed = true
+		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed after it was read: additions are not sent because no_follow is set", path))
+	}
+	return false
 }
 
 // staleCooldown is how long a stale file is left with no handle open before
@@ -573,7 +755,7 @@ func (a *FileAdapter) releaseStale(path string, info *tailInfo) {
 	info.reopening = true
 	info.staleReopens++
 	msg := fmt.Sprintf("[STALE HANDLE] %s changed but nothing was read since the last poll | closing it for %s, then reopening at offset=%d (reopen #%d)",
-		path, a.staleCooldown(), info.resumeOffset.Load(), info.staleReopens)
+		path, a.staleCooldown(), info.run.resumeOffset.Load(), info.staleReopens)
 	// Reported once through OnError, like [ROTATION DETECTED]; a file that
 	// keeps going stale would otherwise repeat it every poll.
 	if info.staleReopens == 1 {
@@ -582,7 +764,7 @@ func (a *FileAdapter) releaseStale(path string, info *tailInfo) {
 		a.conf.ClientOptions.DebugLog(msg)
 	}
 
-	old, done := info.tail, info.handlerDone
+	old, run := info.tail, info.run
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -594,9 +776,7 @@ func (a *FileAdapter) releaseStale(path string, info *tailInfo) {
 			a.conf.ClientOptions.OnError(fmt.Errorf("error stopping stale tail: %v", err))
 		}
 		// Once the old handler has returned, resumeOffset is final.
-		if done != nil {
-			<-done
-		}
+		<-run.done
 
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -611,11 +791,11 @@ func (a *FileAdapter) releaseStale(path string, info *tailInfo) {
 // from the poll loop, so a tail started here is always one Close() stops.
 func (a *FileAdapter) reopenReleased(path string, info *tailInfo, stat os.FileInfo) {
 	info.released = false
-	offset := info.resumeOffset.Load()
-	// A different or shorter file now sits at this path (a rotation that
-	// inode tracking cannot see, as on Windows, or a rewrite): read it from
-	// the start, as the tail itself would on a reopen.
-	if !os.SameFile(info.openStat, stat) || stat.Size() < offset {
+	offset := info.run.resumeOffset.Load()
+	// Read a replaced file from the start, as the tail itself would on a
+	// reopen. With no_follow, only a replaced file is released: it may have
+	// grown past offset since.
+	if a.conf.NoFollow || isReplaced(info, stat) {
 		offset = 0
 	}
 	t, err := tail.TailFile(path, a.tailConfig(&tail.SeekInfo{Offset: offset, Whence: io.SeekStart}))
@@ -627,10 +807,11 @@ func (a *FileAdapter) reopenReleased(path string, info *tailInfo, stat os.FileIn
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("[STALE HANDLE] reopened %s at offset=%d", path, offset))
 	info.openStat = pinFileID(stat)
 	info.seenModTime = time.Time{}
+	info.notFollowed = false
 	a.startTail(info, t, offset)
 }
 
-func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo) {
+func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo, run *tailRun) {
 	filename := t.Filename
 	a.conf.ClientOptions.DebugLog(fmt.Sprintf("[TAIL START] Beginning to tail: %s", filename))
 	pLastData := &info.lastData
@@ -668,6 +849,9 @@ func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo) {
 					return
 				}
 
+				if a.conf.NoFollow {
+					run.content.addLine(line)
+				}
 				atomic.StoreInt64(pLastData, time.Now().Unix())
 				lineLen := int64(len(line.Text))
 				info.linesRead.Add(1)
@@ -681,7 +865,7 @@ func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo) {
 				}
 
 				a.handleLine(line.Text)
-				info.resumeOffset.Store(line.SeekInfo.Offset)
+				run.resumeOffset.Store(line.SeekInfo.Offset)
 
 			case <-logTicker.C:
 				// Periodic health log
@@ -704,6 +888,9 @@ func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo) {
 					return
 				}
 
+				if a.conf.NoFollow {
+					run.content.addLine(line)
+				}
 				lineText := strings.TrimSpace(line.Text)
 				if lineText == "" { // Skip empty lines.
 					continue
@@ -726,7 +913,7 @@ func (a *FileAdapter) handleInput(t *tail.Tail, info *tailInfo) {
 					}
 
 					a.handleLine(string(rawJSON))
-					info.resumeOffset.Store(line.SeekInfo.Offset)
+					run.resumeOffset.Store(line.SeekInfo.Offset)
 					jsonLines = nil // Reset for the next object.
 				}
 
