@@ -999,17 +999,25 @@ func testStaleHandleReopen(t *testing.T, poll bool) {
 // With no_follow a file is read once: what is added later is not sent, and the
 // adapter says so once. Another file at the same path is sent.
 func TestNoFollow(t *testing.T) {
+	// The same size, so the tail that is still reading finds nothing more.
+	rewriteSameSize := func(t *testing.T, path string) {
+		assert.NoError(t, os.WriteFile(path, []byte("new 11\nnew 22\n"), 0644))
+	}
 	cases := []struct {
 		name string
 		// inactivityThreshold is in seconds; 0 leaves the check off.
 		inactivityThreshold int
-		// pollingInterval, when set, is so long that the change comes before
-		// the first poll after the file was read.
-		pollingInterval time.Duration
-		content         string
-		change          func(t *testing.T, path string)
-		want            []string
-		wantWarning     bool
+		pollingInterval     time.Duration
+		// skipExisting leaves backfill off: what the file has at the start
+		// is not sent.
+		skipExisting bool
+		// isChangedDuringRead makes the change while the last line is
+		// handled, so before the poll loop looks at the file again.
+		isChangedDuringRead bool
+		content             string
+		change              func(t *testing.T, path string)
+		want                []string
+		wantWarning         bool
 	}{
 		{
 			name:    "additions",
@@ -1074,27 +1082,42 @@ func TestNoFollow(t *testing.T) {
 			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
 		},
 		{
-			name:            "rewritten longer right after it was read",
-			pollingInterval: 500 * time.Millisecond,
-			content:         "line 1\nline 2\n",
-			change: func(t *testing.T, path string) {
-				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
-			},
-			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+			name:                "rewritten while it was read",
+			isChangedDuringRead: true,
+			content:             "line 1\nline 2\n",
+			change:              rewriteSameSize,
+			want:                []string{"line 1", "line 2", "new 11", "new 22"},
 		},
 		{
-			name:                "rewritten longer right after it was read, inactive at the next poll",
+			name:                "rewritten while it was read, inactive at the next poll",
 			inactivityThreshold: 1,
-			pollingInterval:     2500 * time.Millisecond,
+			pollingInterval:     1500 * time.Millisecond,
+			isChangedDuringRead: true,
 			content:             "line 1\nline 2\n",
+			change:              rewriteSameSize,
+			want:                []string{"line 1", "line 2", "new 11", "new 22"},
+		},
+		{
+			name:         "additions to a file that is skipped",
+			skipExisting: true,
+			content:      "line 1\nline 2\n",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, appendToFile(path, "line 3\n"))
+			},
+			wantWarning: true,
+		},
+		{
+			name:         "a file that is skipped, rewritten longer",
+			skipExisting: true,
+			content:      "line 1\nline 2\n",
 			change: func(t *testing.T, path string) {
 				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
 			},
-			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+			want: []string{"new 1", "new 2", "new 3"},
 		},
 		{
 			name:    "additions to a file longer than what identifies it",
-			content: "line 1\nline 2\n" + strings.Repeat("\n", 3*contentSumEdge),
+			content: "line 1\nline 2\n" + strings.Repeat("\n", 3*readContentEdge),
 			change: func(t *testing.T, path string) {
 				require.NoError(t, appendToFile(path, "line 3\n"))
 			},
@@ -1117,6 +1140,10 @@ func TestNoFollow(t *testing.T) {
 			tmpDir := t.TempDir()
 			testFile := filepath.Join(tmpDir, "once.log")
 			createTestFile(t, testFile, tc.content)
+			// The clock of the file system is coarse: a change made at once
+			// must get another time.
+			created := time.Now().Add(-10 * time.Millisecond)
+			require.NoError(t, os.Chtimes(testFile, created, created))
 
 			var mu sync.Mutex
 			var received, warnings []string
@@ -1137,7 +1164,7 @@ func TestNoFollow(t *testing.T) {
 				cancel: cancel,
 				conf: FileConfig{
 					FilePath:            filepath.Join(tmpDir, "*.log"),
-					Backfill:            true,
+					Backfill:            !tc.skipExisting,
 					NoFollow:            true,
 					InactivityThreshold: tc.inactivityThreshold,
 					ClientOptions: uspclient.ClientOptions{
@@ -1157,6 +1184,9 @@ func TestNoFollow(t *testing.T) {
 				pollingInterval:       pollingInterval,
 				staleCooldownOverride: time.Millisecond,
 				lineCb: func(line string) {
+					if tc.isChangedDuringRead && line == "line 2" {
+						tc.change(t, testFile)
+					}
 					mu.Lock()
 					defer mu.Unlock()
 					received = append(received, line)
@@ -1173,20 +1203,22 @@ func TestNoFollow(t *testing.T) {
 				adapter.wg.Wait()
 			})
 
-			// The file was read, and is inactive if the case asks for it.
-			require.Eventually(t, func() bool {
-				adapter.mu.Lock()
-				defer adapter.mu.Unlock()
-				info := adapter.tailFiles[testFile]
-				if info == nil || !handlerEnded(info) {
-					return false
+			if !tc.isChangedDuringRead {
+				// The file was read, and is inactive if the case asks for it.
+				require.Eventually(t, func() bool {
+					adapter.mu.Lock()
+					defer adapter.mu.Unlock()
+					info := adapter.tailFiles[testFile]
+					return info != nil && info.run.ended() && (tc.inactivityThreshold == 0 || info.isInactive)
+				}, 10*time.Second, 10*time.Millisecond)
+				if tc.skipExisting {
+					require.Empty(t, snapshot(&received))
+				} else {
+					require.Equal(t, []string{"line 1", "line 2"}, snapshot(&received))
 				}
-				return tc.pollingInterval != 0 || tc.inactivityThreshold == 0 || info.isInactive
-			}, 10*time.Second, 10*time.Millisecond)
-			require.Equal(t, []string{"line 1", "line 2"}, snapshot(&received))
-			require.Never(t, func() bool { return len(snapshot(&warnings)) > 0 }, 200*time.Millisecond, 50*time.Millisecond)
-
-			tc.change(t, testFile)
+				require.Never(t, func() bool { return len(snapshot(&warnings)) > 0 }, 200*time.Millisecond, 50*time.Millisecond)
+				tc.change(t, testFile)
+			}
 			if tc.wantWarning {
 				require.Eventually(t, func() bool { return len(snapshot(&warnings)) > 0 }, 10*time.Second, 10*time.Millisecond)
 				// Later changes are not reported again.
@@ -1203,6 +1235,89 @@ func TestNoFollow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A file that became inactive before its turn with serialize_files is read
+// once, by the tail that replaces the one that was stopped.
+func TestNoFollowInactiveBeforeItsTurn(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "waits.log")
+	createTestFile(t, testFile, "line 1\nline 2\n")
+
+	var mu sync.Mutex
+	var received []string
+	usp, err := uspclient.NewClient(context.Background(), uspclient.ClientOptions{TestSinkMode: true})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	turn := semaphore.NewWeighted(1)
+	require.NoError(t, turn.Acquire(ctx, 1)) // another file has it
+	warned := make(chan struct{}, 10)
+	adapter := &FileAdapter{
+		ctx:    ctx,
+		cancel: cancel,
+		conf: FileConfig{
+			FilePath:            filepath.Join(tmpDir, "*.log"),
+			Backfill:            true,
+			NoFollow:            true,
+			SerializeFiles:      true,
+			InactivityThreshold: 1,
+			ClientOptions: uspclient.ClientOptions{
+				DebugLog: func(string) {},
+				OnError:  func(error) {},
+				OnWarning: func(msg string) {
+					if strings.HasPrefix(msg, "[NO FOLLOW] ") {
+						warned <- struct{}{}
+					}
+				},
+			},
+		},
+		tailFiles:       make(map[string]*tailInfo),
+		uspClient:       usp,
+		pollingInterval: 50 * time.Millisecond,
+		serialFeed:      turn,
+		lineCb: func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			received = append(received, line)
+		},
+	}
+	polling := make(chan struct{})
+	go func() {
+		defer close(polling)
+		adapter.pollFiles()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-polling
+		adapter.wg.Wait()
+	})
+	currentRun := func() *tailRun {
+		adapter.mu.Lock()
+		defer adapter.mu.Unlock()
+		if info := adapter.tailFiles[testFile]; info != nil {
+			return info.run
+		}
+		return nil
+	}
+
+	var first *tailRun
+	require.Eventually(t, func() bool { first = currentRun(); return first != nil }, 10*time.Second, 10*time.Millisecond)
+	// Stopped as inactive, then started again: the file is recent.
+	require.Eventually(t, func() bool { return currentRun() != first }, 10*time.Second, 10*time.Millisecond)
+	require.False(t, first.ended(), "the first handler still waits")
+	require.NoError(t, os.Chtimes(testFile, time.Now(), time.Now().Add(time.Hour))) // not inactive again
+	turn.Release(1)
+
+	require.Eventually(t, func() bool { return first.ended() && currentRun().ended() }, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, appendToFile(testFile, "line 3\n"))
+	select {
+	case <-warned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the addition was not reported")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"line 1", "line 2"}, received)
 }
 
 type fakeFileInfo struct {
@@ -1234,9 +1349,9 @@ func TestIsStaleHandle(t *testing.T) {
 		{"quiet again", fakeFileInfo{260, t1.Add(2 * time.Second)}, 180, false},
 	}
 	a := &FileAdapter{}
-	info := &tailInfo{}
+	info := &tailInfo{run: &tailRun{}}
 	for _, step := range steps {
-		info.resumeOffset.Store(step.offset)
+		info.run.resumeOffset.Store(step.offset)
 		assert.Equal(t, step.stale, a.isStaleHandle(info, step.stat), step.name)
 	}
 }
