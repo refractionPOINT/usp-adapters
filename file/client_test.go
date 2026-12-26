@@ -1029,6 +1029,31 @@ func TestNoFollow(t *testing.T) {
 			wantWarning: true,
 		},
 		{
+			name:    "written after it was found empty",
+			content: "",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, appendToFile(path, "line 1\nline 2\n"))
+			},
+			want: []string{"line 1", "line 2"},
+		},
+		{
+			name:                "written after it was found empty, when inactive",
+			inactivityThreshold: 1,
+			content:             "",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, appendToFile(path, "line 1\nline 2\n"))
+			},
+			want: []string{"line 1", "line 2"},
+		},
+		{
+			name:    "touched while empty",
+			content: "",
+			change: func(t *testing.T, path string) {
+				now := time.Now().Add(time.Second)
+				require.NoError(t, os.Chtimes(path, now, now))
+			},
+		},
+		{
 			name:    "additions after an unfinished line",
 			content: "line 1\nline 2",
 			change: func(t *testing.T, path string) {
@@ -1211,7 +1236,7 @@ func TestNoFollow(t *testing.T) {
 					info := adapter.tailFiles[testFile]
 					return info != nil && info.run.ended() && (tc.inactivityThreshold == 0 || info.isInactive)
 				}, 10*time.Second, 10*time.Millisecond)
-				if tc.skipExisting {
+				if tc.skipExisting || tc.content == "" {
 					require.Empty(t, snapshot(&received))
 				} else {
 					require.Equal(t, []string{"line 1", "line 2"}, snapshot(&received))
@@ -1237,8 +1262,8 @@ func TestNoFollow(t *testing.T) {
 	}
 }
 
-// A file that became inactive before its turn with serialize_files is read
-// once, by the tail that replaces the one that was stopped.
+// A file that waits for its turn with serialize_files for longer than the
+// inactivity threshold is read once, when its turn comes.
 func TestNoFollowInactiveBeforeItsTurn(t *testing.T) {
 	tmpDir := t.TempDir()
 	testFile := filepath.Join(tmpDir, "waits.log")
@@ -1302,13 +1327,18 @@ func TestNoFollowInactiveBeforeItsTurn(t *testing.T) {
 
 	var first *tailRun
 	require.Eventually(t, func() bool { first = currentRun(); return first != nil }, 10*time.Second, 10*time.Millisecond)
-	// Stopped as inactive, then started again: the file is recent.
-	require.Eventually(t, func() bool { return currentRun() != first }, 10*time.Second, 10*time.Millisecond)
-	require.False(t, first.ended(), "the first handler still waits")
-	require.NoError(t, os.Chtimes(testFile, time.Now(), time.Now().Add(time.Hour))) // not inactive again
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(testFile, old, old))
+	// Several polls leave its tail alone.
+	require.Never(t, func() bool { return currentRun() != first || first.ended() }, 500*time.Millisecond, 50*time.Millisecond)
 	turn.Release(1)
 
-	require.Eventually(t, func() bool { return first.ended() && currentRun().ended() }, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(received) == 2
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Eventually(t, first.ended, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, appendToFile(testFile, "line 3\n"))
 	select {
 	case <-warned:
