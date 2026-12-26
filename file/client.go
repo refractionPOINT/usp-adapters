@@ -103,6 +103,9 @@ type tailInfo struct {
 	// a no_follow tail reached the end of the file. Valid once handlerDone
 	// is closed.
 	readSum []byte
+	// checkedStat is the file as it was when mustReread last looked at its
+	// content, or before that when the tail opened it.
+	checkedStat os.FileInfo
 	// processedAsParquet marks entries created by the Parquet decode path.
 	// These have no tail goroutine — the file was read once, decoded, and
 	// emitted as JSON lines — so the poll loop must skip tail/inactivity
@@ -322,9 +325,8 @@ func (a *FileAdapter) pollFiles() {
 						continue
 					}
 					// With no_follow, a file that was read whole is only read
-					// again when it was replaced. isStaleHandle tells a change
-					// from a file that just became inactive.
-					if !a.conf.NoFollow || info.cutShort || (a.isStaleHandle(info, stat) && a.mustReread(path, info, stat)) {
+					// again when it was replaced.
+					if !a.conf.NoFollow || info.cutShort || a.mustReread(path, info, stat) {
 						a.conf.ClientOptions.OnError(fmt.Errorf("[REACTIVATION] File reactivated: %s | inode=%d | restarting from beginning | mtime=%s",
 							path, currentInode, modTime.Format(time.RFC3339)))
 
@@ -379,10 +381,15 @@ func (a *FileAdapter) pollFiles() {
 							timeSinceLastData, path, info.linesRead.Load(), info.bytesRead.Load()))
 					}
 
-					if !info.isInactive && a.isStaleHandle(info, stat) {
-						if !a.conf.NoFollow || a.mustReread(path, info, stat) {
+					if info.isInactive {
+						continue
+					}
+					if a.conf.NoFollow {
+						if a.mustReread(path, info, stat) {
 							a.releaseStale(path, info)
 						}
+					} else if a.isStaleHandle(info, stat) {
+						a.releaseStale(path, info)
 					}
 				}
 			} else {
@@ -532,12 +539,14 @@ func (a *FileAdapter) tailConfig(location *tail.SeekInfo) tail.Config {
 }
 
 // startTail makes t the tail behind info and starts the goroutine that
-// ships its lines. startOffset is the byte offset t begins reading at.
+// ships its lines. startOffset is the byte offset t begins reading at, and
+// info.openStat is the file as it was before t opened it.
 // Callers hold a.mu.
 func (a *FileAdapter) startTail(info *tailInfo, t *tail.Tail, startOffset int64) {
 	info.tail = t
 	info.resumeOffset.Store(startOffset)
 	info.seenOffset = startOffset
+	info.checkedStat = info.openStat
 	done := make(chan struct{})
 	info.handlerDone = done
 	a.wg.Add(1)
@@ -631,9 +640,10 @@ func contentSum(path string, size int64) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-// mustReread reports whether a no_follow file that changed has to be read
-// again from its start: when it was replaced or written anew, and not when it
-// was only added to. Additions are reported, once per file. Callers hold a.mu.
+// mustReread reports whether a no_follow file has to be read again from its
+// start: when it was replaced or written anew since it was opened, and not when
+// it was only added to. Additions are reported, once per file. Callers hold
+// a.mu.
 func (a *FileAdapter) mustReread(path string, info *tailInfo, stat os.FileInfo) bool {
 	if isReplaced(info, stat) {
 		return true
@@ -641,16 +651,19 @@ func (a *FileAdapter) mustReread(path string, info *tailInfo, stat os.FileInfo) 
 	if !handlerEnded(info) {
 		return false // still reading the file
 	}
+	if stat.Size() == info.checkedStat.Size() && stat.ModTime().Equal(info.checkedStat.ModTime()) {
+		return false
+	}
 	sum, err := contentSum(path, info.resumeOffset.Load())
 	if err != nil {
 		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed and cannot be read, will retry: %v", path, err))
-		info.seenModTime = time.Unix(0, 0) // a change at the next poll too
 		return false
 	}
 	if !bytes.Equal(sum, info.readSum) {
 		return true
 	}
-	if !info.notFollowed {
+	info.checkedStat = stat
+	if !info.notFollowed && stat.Size() > info.resumeOffset.Load() {
 		info.notFollowed = true
 		a.conf.ClientOptions.OnWarning(fmt.Sprintf("[NO FOLLOW] %s changed after it was read: additions are not sent because no_follow is set", path))
 	}

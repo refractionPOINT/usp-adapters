@@ -1003,10 +1003,13 @@ func TestNoFollow(t *testing.T) {
 		name string
 		// inactivityThreshold is in seconds; 0 leaves the check off.
 		inactivityThreshold int
-		content             string
-		change              func(t *testing.T, path string)
-		want                []string
-		wantWarning         bool
+		// pollingInterval, when set, is so long that the change comes before
+		// the first poll after the file was read.
+		pollingInterval time.Duration
+		content         string
+		change          func(t *testing.T, path string)
+		want            []string
+		wantWarning     bool
 	}{
 		{
 			name:    "additions",
@@ -1033,8 +1036,7 @@ func TestNoFollow(t *testing.T) {
 				now := time.Now().Add(time.Second)
 				require.NoError(t, os.Chtimes(path, now, now))
 			},
-			want:        []string{"line 1", "line 2"},
-			wantWarning: true,
+			want: []string{"line 1", "line 2"},
 		},
 		{
 			name:                "additions to an inactive file",
@@ -1065,6 +1067,25 @@ func TestNoFollow(t *testing.T) {
 		{
 			name:                "rewritten longer when inactive",
 			inactivityThreshold: 1,
+			content:             "line 1\nline 2\n",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
+			},
+			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+		},
+		{
+			name:            "rewritten longer right after it was read",
+			pollingInterval: 500 * time.Millisecond,
+			content:         "line 1\nline 2\n",
+			change: func(t *testing.T, path string) {
+				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
+			},
+			want: []string{"line 1", "line 2", "new 1", "new 2", "new 3"},
+		},
+		{
+			name:                "rewritten longer right after it was read, inactive at the next poll",
+			inactivityThreshold: 1,
+			pollingInterval:     2500 * time.Millisecond,
 			content:             "line 1\nline 2\n",
 			change: func(t *testing.T, path string) {
 				require.NoError(t, os.WriteFile(path, []byte("new 1\nnew 2\nnew 3\n"), 0644))
@@ -1104,6 +1125,10 @@ func TestNoFollow(t *testing.T) {
 				defer mu.Unlock()
 				return append([]string(nil), *s...)
 			}
+			pollingInterval := tc.pollingInterval
+			if pollingInterval == 0 {
+				pollingInterval = 50 * time.Millisecond
+			}
 			usp, err := uspclient.NewClient(context.Background(), uspclient.ClientOptions{TestSinkMode: true})
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -1129,7 +1154,7 @@ func TestNoFollow(t *testing.T) {
 				},
 				tailFiles:             make(map[string]*tailInfo),
 				uspClient:             usp,
-				pollingInterval:       50 * time.Millisecond,
+				pollingInterval:       pollingInterval,
 				staleCooldownOverride: time.Millisecond,
 				lineCb: func(line string) {
 					mu.Lock()
@@ -1148,8 +1173,7 @@ func TestNoFollow(t *testing.T) {
 				adapter.wg.Wait()
 			})
 
-			// The file was read, and a later poll recorded its state (or
-			// found it inactive), so what follows is a change.
+			// The file was read, and is inactive if the case asks for it.
 			require.Eventually(t, func() bool {
 				adapter.mu.Lock()
 				defer adapter.mu.Unlock()
@@ -1157,10 +1181,7 @@ func TestNoFollow(t *testing.T) {
 				if info == nil || !handlerEnded(info) {
 					return false
 				}
-				if tc.inactivityThreshold > 0 {
-					return info.isInactive
-				}
-				return !info.seenModTime.IsZero()
+				return tc.pollingInterval != 0 || tc.inactivityThreshold == 0 || info.isInactive
 			}, 10*time.Second, 10*time.Millisecond)
 			require.Equal(t, []string{"line 1", "line 2"}, snapshot(&received))
 			require.Never(t, func() bool { return len(snapshot(&warnings)) > 0 }, 200*time.Millisecond, 50*time.Millisecond)
