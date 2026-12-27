@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -113,9 +114,20 @@ type SentinelOneAdapter struct {
 	doStop    *utils.Event
 
 	ctx context.Context
+
+	// deliverCtx ends the wait for acknowledgements of a lookback delivery.
+	deliverCtx   context.Context
+	stopDelivery context.CancelFunc
 }
 
 type SentinelOneConfig struct {
+	// Lookback is set by an embedding host, never by configuration. It makes
+	// every start re-read a recent window and drop the records of it that were
+	// already delivered, so a restart does not skip records. Without it, a
+	// start begins at StartTime, or at the current time. The agents inventory
+	// is not affected: every start ships it in full.
+	Lookback *utils.LookbackConfig `json:"-" yaml:"-"`
+
 	ClientOptions       uspclient.ClientOptions `json:"client_options" yaml:"client_options"`
 	Domain              string                  `json:"domain" yaml:"domain"`
 	APIKey              string                  `json:"api_key" yaml:"api_key"`
@@ -165,6 +177,9 @@ type SentinelOneConfig struct {
 }
 
 func (c *SentinelOneConfig) Validate() error {
+	if err := c.Lookback.Validate(); err != nil {
+		return err
+	}
 	if err := c.ClientOptions.Validate(); err != nil {
 		return fmt.Errorf("client_options: %v", err)
 	}
@@ -266,6 +281,9 @@ func newSentinelOneAdapter(ctx context.Context, conf SentinelOneConfig, sink usp
 	if conf.APIKey == "" {
 		return nil, nil, errors.New("missing api_key")
 	}
+	if err := conf.Lookback.Validate(); err != nil {
+		return nil, nil, err
+	}
 
 	a := &SentinelOneAdapter{
 		conf:     conf,
@@ -283,6 +301,10 @@ func newSentinelOneAdapter(ctx context.Context, conf SentinelOneConfig, sink usp
 		}
 		a.uspClient = uspClient
 	}
+	if _, ok := a.uspClient.(receiptSink); conf.Lookback != nil && !ok {
+		return nil, nil, uspclient.ErrorReceiptUnavailable
+	}
+	a.deliverCtx, a.stopDelivery = context.WithCancel(ctx)
 
 	a.httpClient = &http.Client{
 		Timeout: 30 * time.Second,
@@ -297,11 +319,7 @@ func newSentinelOneAdapter(ctx context.Context, conf SentinelOneConfig, sink usp
 
 	// Set sane default for the content types.
 	if a.conf.URLs == "" {
-		a.urls = []string{
-			"/web/api/v2.1/activities",
-			"/web/api/v2.1/cloud-detection/alerts",
-			"/web/api/v2.1/threats",
-		}
+		a.urls = append(a.urls, defaultURLs...)
 	} else {
 		for _, s := range strings.Split(a.conf.URLs, ",") {
 			s = strings.TrimSpace(s)
@@ -367,6 +385,10 @@ func newSentinelOneAdapter(ctx context.Context, conf SentinelOneConfig, sink usp
 
 func (a *SentinelOneAdapter) Close() error {
 	defer utils.StopBlockedProducers(a.uspClient)()
+	// Same grace for a lookback delivery waiting for its acknowledgements. The
+	// records it gives up on are not remembered, so the next start repeats them.
+	defer a.stopDelivery()
+	defer time.AfterFunc(10*time.Second, a.stopDelivery).Stop()
 	a.conf.ClientOptions.DebugLog("closing")
 	a.doStop.Set()
 	a.wgSenders.Wait()
@@ -392,14 +414,19 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 	lastCreatedAt := ""
 	isDataFound := false
 	answered := false
+	a.conf.Lookback.Observe(utils.LookbackObservation{Starts: 1})
 	for isFirstRun || isDataFound || !a.doStop.WaitFor(a.conf.TimeBetweenRequests) {
 		isDataFound = false
 		qValues := url.Values{}
 		now := time.Now().UTC()
+		isInitialRead := isFirstRun
+		if a.conf.Lookback != nil && slices.Contains(defaultURLs, endpoint) {
+			qValues.Set("limit", lookbackPageLimit)
+		}
 		if isFirstRun {
 			start := a.conf.StartTime
 			if start == "" {
-				start = now.Add(-15 * time.Second).Format(s1TimeFormat)
+				start = a.firstStart(now, 15*time.Second).Format(s1TimeFormat)
 			}
 			lastCreatedAt = start
 			end := now.Format(s1TimeFormat)
@@ -431,6 +458,8 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 				continue
 			}
 			nextPage = resp.NextPageCursor()
+			a.conf.Lookback.Observe(utils.LookbackObservation{Fetched: uint64(len(resp.Data))})
+			var replay []utils.ReplayEvent
 			for _, event := range resp.Data {
 				isDataFound = true
 				nFetched++
@@ -452,11 +481,14 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 					ts = uint64(now.UnixMilli())
 				}
 
-				if !a.ship(&protocol.DataMessage{
+				msg := &protocol.DataMessage{
 					EventType:   eventType,
 					JsonPayload: event,
 					TimestampMs: ts,
-				}) {
+				}
+				if a.conf.Lookback != nil {
+					replay = append(replay, a.replayEvent(endpoint, event, msg))
+				} else if !a.ship(msg) {
 					return
 				}
 				// A local timestamp used for shipping cannot advance source progress.
@@ -468,8 +500,14 @@ func (a *SentinelOneAdapter) fetchEvents(endpoint string) {
 					latestCreatedAt = eventCreatedAt
 				}
 			}
+			if a.conf.Lookback != nil && !a.deliver(replay) {
+				return
+			}
 			if nextPage == "" {
 				lastCreatedAt = latestCreatedAt
+				if isInitialRead {
+					a.conf.Lookback.Observe(utils.LookbackObservation{Completed: 1})
+				}
 				break
 			}
 		}
@@ -558,6 +596,7 @@ func (a *SentinelOneAdapter) callWithRetry(answered *bool, name string, call fun
 			*answered = true
 			return true, true
 		}
+		a.conf.Lookback.Observe(utils.LookbackObservation{Failures: 1, Failure: utils.LookbackFailureRequest})
 
 		// Check if this is a transient error worth retrying
 		if !isTransientError(err) {
