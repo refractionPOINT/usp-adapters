@@ -178,7 +178,7 @@ func (v *outageVendor) RoundTrip(r *http.Request) (*http.Response, error) {
 // advisory ends the instance, and a new one starts from the same configuration
 // a little later. All the instances ship to the same sink.
 type outageHost struct {
-	sink memorySink
+	sink ackingSink
 
 	mu       sync.Mutex
 	advisory []error
@@ -299,7 +299,7 @@ func TestOutageLosesNoRecords(t *testing.T) {
 			if o.only != "" && o.only != f.eventType {
 				continue
 			}
-			t.Run(f.eventType+"/"+o.name, func(t *testing.T) {
+			test := func(t *testing.T) {
 				runOutageTest(t, f.conf, nil, func(t *testing.T, v *outageVendor, h *outageHost) {
 					// The outage starts right before a poll, so a whole
 					// interval of records from before it is still unread.
@@ -334,7 +334,11 @@ func TestOutageLosesNoRecords(t *testing.T) {
 					require.NotEmpty(t, advisory, "an outage must be reported")
 					require.Contains(t, advisory[0].Error(), "failed after 3 attempts")
 				})
-			})
+			}
+			t.Run(f.eventType+"/"+o.name, test)
+			f.conf.Lookback, _ = newTestLookback()
+			t.Run(f.eventType+"/"+o.name+"/lookback", test)
+			f.conf.Lookback = nil
 		}
 	}
 }
