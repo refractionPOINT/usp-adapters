@@ -4,7 +4,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/debug"
@@ -149,52 +148,34 @@ func (m *serviceInstance) Execute(args []string, r <-chan svc.ChangeRequest, cha
 		os.Exit(1)
 		return
 	}
-	clients := []USPClient{}
-	chRunnings := make(chan struct{})
-	for _, config := range configsToRun {
-		log("starting adapter: %s", method)
-		client, chRunning, err := runAdapter(context.Background(), method, *config, false)
-		if err != nil {
-			saveErrorOnDisk(logError("runAdapter(): %v", err))
-			return false, 1
-		}
-		clients = append(clients, client)
+	starter := newConfigStarter(newAdapterSet())
+	starter.hideConfig = true
+	stop := make(chan struct{})
+	err = starter.runUntilStopped(method, configsToRun, stop, func() {
+		changes <- svc.Status{State: svc.Running, Accepts: acceptedControls}
 		go func() {
-			<-chRunning
-			chRunnings <- struct{}{}
+			var stopOnce sync.Once
+			for c := range r {
+				if c.Cmd == svc.Stop || c.Cmd == svc.Shutdown {
+					changes <- svc.Status{State: svc.StopPending, Accepts: acceptedControls}
+					stopOnce.Do(func() { close(stop) })
+				} else if c.Cmd == svc.Interrogate {
+					changes <- c.CurrentStatus
+				} else {
+					logError("unexpected control request: #%d", c)
+				}
+			}
 		}()
+	})
+	if err != nil {
+		saveErrorOnDisk(logError("runUntilStopped(): %v", err))
+		return false, 1
 	}
 
-	wg := sync.WaitGroup{}
-
-	go func() {
-		for c := range r {
-			if c.Cmd == svc.Stop || c.Cmd == svc.Shutdown {
-				changes <- svc.Status{State: svc.StopPending, Accepts: acceptedControls}
-				for _, client := range clients {
-					client.Close()
-				}
-			} else if c.Cmd == svc.Interrogate {
-				changes <- c.CurrentStatus
-			} else {
-				logError("unexpected control request: #%d", c)
-			}
-		}
-	}()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		<-chRunnings
-		// Report repeats still folded in the limiters before reporting the
-		// service stopped, after which the process may end at any time.
-		flushLogLimiters(true)
-		changes <- svc.Status{State: svc.Stopped, Accepts: acceptedControls}
-	}()
-
-	changes <- svc.Status{State: svc.Running, Accepts: acceptedControls}
-
-	wg.Wait()
+	// Report repeats still folded in the limiters before reporting the
+	// service stopped, after which the process may end at any time.
+	flushLogLimiters(true)
+	changes <- svc.Status{State: svc.Stopped, Accepts: acceptedControls}
 	return false, 0
 }
 

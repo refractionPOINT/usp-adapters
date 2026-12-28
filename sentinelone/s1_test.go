@@ -658,11 +658,11 @@ func TestSiteAndAccountScopingAppliedToRequests(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/web/api/v2.1/activities":
-			sawActivities.Store(true)
 			activitiesQuery.Store(r.URL.Query())
+			sawActivities.Store(true)
 		case "/web/api/v2.1/agents":
-			sawAgents.Store(true)
 			agentsQuery.Store(r.URL.Query())
+			sawAgents.Store(true)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return

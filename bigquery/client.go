@@ -7,10 +7,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
+	"strings"
 	"sync"
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"cloud.google.com/go/civil"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 
@@ -49,10 +52,35 @@ func (bq *BigQueryConfig) Validate() error {
 	if bq.SqlQuery == "" {
 		return errors.New("missing sql query")
 	}
-	return nil
+	_, err := bq.queryInterval()
+	return err
+}
+
+// queryInterval is the time to wait between two runs of the query. A one-time
+// load has no second run and may leave it out.
+func (bq *BigQueryConfig) queryInterval() (time.Duration, error) {
+	if bq.QueryInterval == "" {
+		if bq.IsOneTimeLoad {
+			return 0, nil
+		}
+		return 0, errors.New("missing query_interval")
+	}
+	d, err := time.ParseDuration(bq.QueryInterval)
+	if err != nil {
+		return 0, fmt.Errorf("invalid query_interval, use a duration such as 30s, 15m or 1h: %w", err)
+	}
+	if d <= 0 && !bq.IsOneTimeLoad {
+		return 0, errors.New("query_interval must be longer than 0")
+	}
+	return d, nil
 }
 
 func NewBigQueryAdapter(ctx context.Context, conf BigQueryConfig) (*BigQueryAdapter, chan struct{}, error) {
+	queryInterval, err := conf.queryInterval()
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Create bq cancellable context
 	ctx, cancel := context.WithCancel(context.Background())
 	bq := &BigQueryAdapter{
@@ -61,7 +89,6 @@ func NewBigQueryAdapter(ctx context.Context, conf BigQueryConfig) (*BigQueryAdap
 		cancel: cancel,
 	}
 
-	var err error
 	if bq.conf.ServiceAccountCreds == "" {
 		if bq.client, err = bigquery.NewClient(context.Background(), bq.conf.ProjectId); err != nil {
 			return nil, nil, err
@@ -86,12 +113,6 @@ func NewBigQueryAdapter(ctx context.Context, conf BigQueryConfig) (*BigQueryAdap
 	bq.uspClient, err = uspclient.NewClient(ctx, conf.ClientOptions)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	// Parse the query interval
-	queryInterval, err := time.ParseDuration(conf.QueryInterval)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid query interval: %w", err)
 	}
 
 	chStopped := make(chan struct{})
@@ -131,21 +152,13 @@ func (bq *BigQueryAdapter) lookupAndSend(ctx context.Context) error {
 		return err
 	}
 
-	// used for accessing column names
-	tableRef := bq.client.DatasetInProject(bq.conf.BigQueryProject, bq.conf.DatasetName).Table(bq.conf.TableName)
-	meta, err := tableRef.Metadata(ctx)
-	if err != nil {
-		return err
-	}
-	schema := meta.Schema
-
-	errChan, rowsChan := make(chan error), make(chan []bigquery.Value, 5000)
+	errChan, rowsChan := make(chan error), make(chan map[string]interface{}, 5000)
 	go func() {
 		defer close(rowsChan)
 		for {
 			var row []bigquery.Value
 
-			err = it.Next(&row)
+			err := it.Next(&row)
 			if errors.Is(err, iterator.Done) {
 				break
 			}
@@ -155,7 +168,8 @@ func (bq *BigQueryAdapter) lookupAndSend(ctx context.Context) error {
 			}
 
 			select {
-			case rowsChan <- row:
+			// The schema of the result, known once a row was read.
+			case rowsChan <- recordToJSON(it.Schema, row):
 			case <-ctx.Done():
 				return
 			}
@@ -173,18 +187,12 @@ func (bq *BigQueryAdapter) lookupAndSend(ctx context.Context) error {
 			default:
 			}
 
-			// Convert response to json format
-			rowMap := make(map[string]interface{})
-			for i, col := range row {
-				rowMap[schema[i].Name] = col // use column name to form json object
-			}
-
 			msg := &protocol.DataMessage{
-				JsonPayload: rowMap,
+				JsonPayload: row,
 				TimestampMs: uint64(time.Now().UnixMilli()),
 			}
 
-			if err = bq.uspClient.Ship(msg, 10*time.Second); err != nil {
+			if err := bq.uspClient.Ship(msg, 10*time.Second); err != nil {
 				if errors.Is(err, uspclient.ErrorBufferFull) {
 					bq.conf.ClientOptions.OnWarning("stream falling behind")
 					err = bq.uspClient.Ship(msg, 1*time.Hour)
@@ -209,6 +217,50 @@ func (bq *BigQueryAdapter) lookupAndSend(ctx context.Context) error {
 		return ctx.Err()
 	}
 
+}
+
+// recordToJSON names the values of a row, or of a RECORD, after their fields.
+func recordToJSON(schema bigquery.Schema, values []bigquery.Value) map[string]interface{} {
+	record := make(map[string]interface{}, len(values))
+	for i, v := range values {
+		record[schema[i].Name] = valueToJSON(schema[i], v)
+	}
+	return record
+}
+
+// valueToJSON returns the value of a field as it is sent. Dates, times and
+// exact numbers, which JSON has no type for, are sent as text.
+func valueToJSON(field *bigquery.FieldSchema, v bigquery.Value) interface{} {
+	switch v := v.(type) {
+	case []bigquery.Value:
+		if !field.Repeated {
+			return recordToJSON(field.Schema, v)
+		}
+		element := *field
+		element.Repeated = false
+		list := make([]interface{}, len(v))
+		for i := range v {
+			list[i] = valueToJSON(&element, v[i])
+		}
+		return list
+	case civil.Date:
+		return v.String()
+	case civil.Time:
+		return v.String()
+	case civil.DateTime:
+		return v.String()
+	case *big.Rat: // NUMERIC and BIGNUMERIC
+		s := bigquery.BigNumericString(v)
+		return strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+	case *bigquery.IntervalValue:
+		return v.String()
+	case *bigquery.RangeValue:
+		return map[string]interface{}{
+			"start": valueToJSON(field, v.Start),
+			"end":   valueToJSON(field, v.End),
+		}
+	}
+	return v
 }
 
 func (bq *BigQueryAdapter) Close() error {
