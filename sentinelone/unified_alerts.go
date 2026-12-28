@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/refractionPOINT/go-uspclient/protocol"
+	"github.com/refractionPOINT/usp-adapters/utils"
 )
 
 const (
@@ -188,6 +189,8 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 	cursor := ""
 
 	answered := false
+	isInitialRead := true
+	a.conf.Lookback.Observe(utils.LookbackObservation{Starts: 1})
 	isFirstRun := true
 	for isFirstRun || !a.doStop.WaitFor(a.conf.TimeBetweenRequests) {
 		isFirstRun = false
@@ -195,7 +198,7 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 			endMs = time.Now().Add(-delay).UnixMilli()
 		}
 		if startMs == 0 {
-			startMs = endMs - unifiedAlertsFirstWindow.Milliseconds()
+			startMs = a.firstStart(time.UnixMilli(endMs), unifiedAlertsFirstWindow).UnixMilli()
 		}
 		if startMs > endMs {
 			// start_time in the future, or the clock went back.
@@ -223,18 +226,26 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 				a.conf.ClientOptions.OnWarning(fmt.Sprintf("unified alerts partial result: %s", strings.Join(page.Warnings, "; ")))
 			}
 
+			a.conf.Lookback.Observe(utils.LookbackObservation{Fetched: uint64(len(page.Edges))})
+			var replay []utils.ReplayEvent
 			for _, edge := range page.Edges {
 				if edge.Node == nil {
 					continue
 				}
-				if !a.ship(&protocol.DataMessage{
+				msg := &protocol.DataMessage{
 					EventType:   unifiedAlertsEventType,
 					JsonPayload: edge.Node,
 					TimestampMs: unifiedAlertTimestamp(edge.Node),
-				}) {
+				}
+				if a.conf.Lookback != nil {
+					replay = append(replay, a.replayEvent(unifiedAlertsEndpoint, edge.Node, msg))
+				} else if !a.ship(msg) {
 					return
 				}
 				nShipped++
+			}
+			if a.conf.Lookback != nil && !a.deliver(replay) {
+				return
 			}
 
 			next := ""
@@ -254,6 +265,10 @@ func (a *SentinelOneAdapter) fetchUnifiedAlerts(product string) {
 		if windowDone {
 			cursor = ""
 			startMs = endMs + 1
+			if isInitialRead {
+				isInitialRead = false
+				a.conf.Lookback.Observe(utils.LookbackObservation{Completed: 1})
+			}
 		}
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetched %d unified alerts (product=%q)", nShipped, product))
 	}
