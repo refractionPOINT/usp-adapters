@@ -20,6 +20,21 @@ const (
 	logsEndpoint   = "https://tap-api-v2.proofpoint.com/v2/siem/all"
 	queryInterval  = 60
 	warnDedupeSize = 100000
+
+	// overlapPeriod is how long a record may take to appear in the API. The
+	// most recent overlapPeriod is always read again.
+	overlapPeriod = 2 * time.Minute
+
+	// The API refuses requests that start more than 7 days ago or that span
+	// more than an hour. Both limits keep a margin.
+	maxLookback = 7*24*time.Hour - 5*time.Minute
+	maxWindow   = 59 * time.Minute
+
+	// minWindow is the narrowest window a backlog is read in. See window. It
+	// is less than what a normal poll spans, so that a request can always get
+	// as small as those that worked before, and more than the time between two
+	// polls, so that it still catches up.
+	minWindow = 2 * time.Minute
 )
 
 // uspSink is the subset of *uspclient.Client the adapter depends on. Expressing
@@ -45,6 +60,14 @@ type ProofpointTapAdapter struct {
 
 	messageDedupe map[string]int64
 	clickDedupe   map[string]int64
+
+	// answered is set by the first good answer of the API.
+	answered bool
+	// window is the most time one request may span. After a failure it is half
+	// of what the failed request spanned, and it grows again with each one that
+	// works, so that a backlog too large to be answered in one piece is still
+	// read.
+	window time.Duration
 }
 
 type ProofpointTapConfig struct {
@@ -94,6 +117,7 @@ func newProofpointTapAdapter(ctx context.Context, conf ProofpointTapConfig, sink
 		clickDedupe:   make(map[string]int64),
 		apiURL:        conf.URL,
 		pollInterval:  conf.PollInterval,
+		window:        maxWindow,
 	}
 	if a.apiURL == "" {
 		a.apiURL = logsEndpoint
@@ -150,7 +174,7 @@ func (a *ProofpointTapAdapter) fetchEvents() {
 	defer a.wgSenders.Done()
 	defer a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetching of %s events exiting", a.apiURL))
 
-	since := time.Now()
+	since := time.Now().Add(-overlapPeriod)
 
 	for !a.doStop.WaitFor(a.pollInterval) {
 		items, newSince, _ := a.makeOneRequest(since)
@@ -182,22 +206,29 @@ func (a *ProofpointTapAdapter) fetchEvents() {
 	}
 }
 
+// makeOneRequest asks for the records from since on, as far as window allows.
+// It returns the new ones and where the next request starts, which is since
+// itself if the request failed.
 func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, time.Time, error) {
 	var newItems []utils.Dict
 
-	sinceWithOverlap := since.Add(-2 * time.Minute).UTC()
-	sinceWithOverlapString := sinceWithOverlap.Format(time.RFC3339)
-	sinceWithOverlapUnix := sinceWithOverlap.Unix()
-	nowTimestamp := time.Now().UTC()
-
-	timeDiff := nowTimestamp.Sub(sinceWithOverlap)
-	var url string
-
-	if timeDiff > 1*time.Hour {
-		url = fmt.Sprintf("%s?format=json&interval=%s/%s", a.apiURL, sinceWithOverlapString, sinceWithOverlap.Add(1*time.Hour).Add(-1*time.Minute).Format(time.RFC3339))
-	} else {
-		url = fmt.Sprintf("%s?format=json&interval=%s/%s", a.apiURL, sinceWithOverlapString, nowTimestamp.Format(time.RFC3339))
+	now := time.Now().UTC()
+	start := since.UTC()
+	if oldest := now.Add(-maxLookback); start.Before(oldest) {
+		start = oldest
 	}
+	end := now
+	if end.Sub(start) > a.window {
+		end = start.Add(a.window)
+	}
+
+	// requestFailed reports a failed request. status is 0 without a response.
+	requestFailed := func(err error, status int) {
+		a.window = max(end.Sub(start)/2, minWindow)
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(err, a.answered, status))
+	}
+
+	url := fmt.Sprintf("%s?format=json&interval=%s/%s", a.apiURL, start.Format(time.RFC3339), end.Format(time.RFC3339))
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -210,7 +241,7 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("http.Client.Do(): %v", err))
+		requestFailed(fmt.Errorf("http.Client.Do(): %v", err), 0)
 		return nil, since, err
 	}
 	defer resp.Body.Close()
@@ -218,11 +249,11 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 	body, err := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		a.conf.ClientOptions.OnError(fmt.Errorf("proofpoint tap api non-200: %s\nRESPONSE: %s", resp.Status, string(body)))
+		requestFailed(fmt.Errorf("proofpoint tap api non-200: %s\nRESPONSE: %s", resp.Status, string(body)), resp.StatusCode)
 		return nil, since, err
 	}
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("read body error: %v", err))
+		requestFailed(fmt.Errorf("read body error: %v", err), resp.StatusCode)
 		return nil, since, err
 	}
 
@@ -235,9 +266,18 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 	}
 
 	err = json.Unmarshal(body, &response)
+	if err == nil && response.QueryEndTime.IsZero() {
+		// Without it there is no place to continue from.
+		err = errors.New("missing queryEndTime")
+	}
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("proofpoint tap api invalid json: %v", err))
+		requestFailed(fmt.Errorf("proofpoint tap api invalid json: %v", err), resp.StatusCode)
 		return nil, since, err
+	}
+	a.answered = true
+	a.window = min(a.window*3/2, maxWindow)
+	if start.After(since) {
+		a.conf.ClientOptions.OnWarning(fmt.Sprintf("proofpoint tap api only goes back 7 days, skipped %s to %s", since.UTC().Format(time.RFC3339), start.Format(time.RFC3339)))
 	}
 
 	for _, event := range response.MessagesDelivered {
@@ -265,7 +305,7 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 	}
 
 	for k, v := range a.messageDedupe {
-		if v < sinceWithOverlapUnix {
+		if v < start.Unix() {
 			delete(a.messageDedupe, k)
 		}
 	}
@@ -299,7 +339,7 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 	}
 
 	for k, v := range a.clickDedupe {
-		if v < sinceWithOverlapUnix {
+		if v < start.Unix() {
 			delete(a.clickDedupe, k)
 		}
 	}
@@ -308,5 +348,10 @@ func (a *ProofpointTapAdapter) makeOneRequest(since time.Time) ([]utils.Dict, ti
 		a.conf.ClientOptions.OnWarning(fmt.Sprintf("click dedupe map size: %d", len(a.clickDedupe)))
 	}
 
-	return newItems, response.QueryEndTime, nil
+	// Continue from the end of what was read, but read what is recent again.
+	next := response.QueryEndTime
+	if recent := now.Add(-overlapPeriod); next.After(recent) {
+		next = recent
+	}
+	return newItems, next, nil
 }

@@ -52,11 +52,14 @@ type SlackAdapter struct {
 	doStop    *utils.Event
 
 	ctx context.Context
+
+	// answered is set by the first good answer of the API.
+	answered bool
 }
 
 type slackResponse struct {
 	Entries  []utils.Dict `json:"entries,omitempty"`
-	Metadata struct {
+	Metadata *struct {
 		NextCursor string `json:"next_cursor,omitempty"`
 	} `json:"response_metadata"`
 }
@@ -313,7 +316,7 @@ func (a *SlackAdapter) makeOneContentRequest(lastTime int64, page string) ([]uti
 	// Issue the request.
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("http.Client.Do(): %v", err))
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("http.Client.Do(): %v", err), a.answered, 0))
 		return nil, "", err
 	}
 	defer resp.Body.Close()
@@ -327,17 +330,27 @@ func (a *SlackAdapter) makeOneContentRequest(lastTime int64, page string) ([]uti
 			truncated = "... (truncated)"
 		}
 		err := fmt.Errorf("slack content api non-200: %s\nRESPONSE: %s%s", resp.Status, string(body), truncated)
-		a.conf.ClientOptions.OnError(err)
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(err, a.answered, resp.StatusCode))
 		return nil, "", err
 	}
 
 	// Parse the response.
 	respData := slackResponse{}
-	jsonDecoder := json.NewDecoder(resp.Body)
-	if err := jsonDecoder.Decode(&respData); err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("slack content api invalid json: %v", err))
+	err = json.NewDecoder(resp.Body).Decode(&respData)
+	if err == nil && respData.Entries == nil && respData.Metadata == nil {
+		// Not a page. Taken for the last one, it would end the scan early.
+		err = errors.New("missing entries")
+	}
+	if err != nil {
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("slack content api invalid json: %v", err), a.answered, resp.StatusCode))
 		return nil, "", err
 	}
 
-	return respData.Entries, respData.Metadata.NextCursor, nil
+	a.answered = true
+
+	nextCursor := ""
+	if respData.Metadata != nil {
+		nextCursor = respData.Metadata.NextCursor
+	}
+	return respData.Entries, nextCursor, nil
 }

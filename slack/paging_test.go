@@ -23,7 +23,7 @@ func TestPagingRetainsCursorPastFiveFailures(t *testing.T) {
 		defer mu.Unlock()
 		q := r.URL.Query()
 		if attempts > 6 {
-			json.NewEncoder(w).Encode(utils.Dict{})
+			json.NewEncoder(w).Encode(utils.Dict{"entries": []utils.Dict{}})
 			return
 		}
 		if floor == "" {
@@ -68,7 +68,7 @@ func TestPagingRejectedCursorRestartsOriginalFloor(t *testing.T) {
 		}
 		// After recovery ordinary polls are free to advance the floor.
 		if q.Get("oldest") != floor {
-			json.NewEncoder(w).Encode(utils.Dict{})
+			json.NewEncoder(w).Encode(utils.Dict{"entries": []utils.Dict{}})
 			return
 		}
 		switch q.Get("cursor") {

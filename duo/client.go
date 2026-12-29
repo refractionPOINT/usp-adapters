@@ -124,6 +124,23 @@ func (a *DuoAdapter) pollDelay() time.Duration {
 	return time.Minute
 }
 
+// checkStat returns an error for an answer that is not a result. Taken for the
+// last page, it would end the scan early.
+func checkStat(stat string) error {
+	if stat != "OK" {
+		return fmt.Errorf("unexpected answer from Duo API: stat %q", stat)
+	}
+	return nil
+}
+
+// requestError returns err, a failed request, as it is reported. The Duo client
+// only gives the status of the response in the text of its error.
+func requestError(name string, err error, answered bool) error {
+	status := 0
+	_, _ = fmt.Sscanf(err.Error(), "invalid HTTP response code from Duo API: [%d]", &status)
+	return utils.VendorRequestError(fmt.Errorf("%s: %v", name, err), answered, status)
+}
+
 func (a *DuoAdapter) fetchAuthLogs() {
 	minTime := time.Now()
 	window := inTenYears
@@ -132,6 +149,7 @@ func (a *DuoAdapter) fetchAuthLogs() {
 	var next func(*url.Values)
 	pendingTime := minTime
 	continuationFailures := 0
+	answered := false
 	wait := time.Duration(0)
 	for !a.doStop.WaitFor(wait) {
 		wait = a.pollDelay()
@@ -141,13 +159,16 @@ func (a *DuoAdapter) fetchAuthLogs() {
 		} else {
 			results, err = a.adminClient.GetAuthLogs(minTime, window, next)
 		}
+		if err == nil {
+			err = checkStat(results.Stat)
+		}
 		resLen := 0
 		if err == nil {
 			resLen = len(results.Response.Logs)
 		}
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetch from auth api: %v %p => %d: %v", minTime, next, resLen, err))
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("GetAuthLogs: %v", err))
+			a.conf.ClientOptions.OnError(requestError("GetAuthLogs", err, answered))
 			if next != nil {
 				continuationFailures++
 				if continuationFailures >= maxContinuationFailures {
@@ -157,6 +178,7 @@ func (a *DuoAdapter) fetchAuthLogs() {
 			}
 			continue
 		}
+		answered = true
 		continuationFailures = 0
 		for _, al := range results.Response.Logs {
 			msg := &protocol.DataMessage{
@@ -214,6 +236,7 @@ func (a *DuoAdapter) fetchAdminLogs() {
 	var next func(*url.Values)
 	pendingTime := minTime
 	continuationFailures := 0
+	answered := false
 	wait := time.Duration(0)
 	for !a.doStop.WaitFor(wait) {
 		wait = a.pollDelay()
@@ -223,13 +246,16 @@ func (a *DuoAdapter) fetchAdminLogs() {
 		} else {
 			results, err = a.adminClient.GetAdminLogs(minTime, next)
 		}
+		if err == nil {
+			err = checkStat(results.Stat)
+		}
 		logLen := 0
 		if results != nil {
 			logLen = len(results.Logs)
 		}
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("fetch from admin api: %v %p => %d: %v", minTime, next, logLen, err))
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("GetAdminLogs: %v", err))
+			a.conf.ClientOptions.OnError(requestError("GetAdminLogs", err, answered))
 			if next != nil {
 				continuationFailures++
 				if continuationFailures >= maxContinuationFailures {
@@ -239,6 +265,7 @@ func (a *DuoAdapter) fetchAdminLogs() {
 			}
 			continue
 		}
+		answered = true
 		continuationFailures = 0
 		for _, al := range results.Logs {
 			msg := &protocol.DataMessage{

@@ -84,8 +84,10 @@ type SublimeAdapter struct {
 	// host's now plus skew, so a host clock running ahead -- or corrected
 	// between polls -- cannot move the cursor past events Sublime has not
 	// created yet.
-	skew       time.Duration
-	started    bool
+	skew    time.Duration
+	started bool
+	// answered is set by the first good answer of the API.
+	answered   bool
 	skewWarned bool
 }
 
@@ -403,31 +405,41 @@ func (a *SublimeAdapter) fetchPage(reqURL string) ([]utils.Dict, error) {
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("http.Client.Do(): %v", err))
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("http.Client.Do(): %v", err), a.answered, 0))
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("read body error: %v", err))
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("sublime api non-200: %s\nRESPONSE: %s", resp.Status, string(body))
-		a.conf.ClientOptions.OnError(err)
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(err, a.answered, resp.StatusCode))
+		return nil, err
+	}
+	if err != nil {
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("read body error: %v", err), a.answered, resp.StatusCode))
 		return nil, err
 	}
 	a.measureSkew(resp.Header.Get("Date"))
 
 	var response struct {
-		Events []utils.Dict `json:"events"`
+		Events json.RawMessage `json:"events"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("sublime api invalid json: %v", err))
+	var events []utils.Dict
+	err = json.Unmarshal(body, &response)
+	if err == nil && response.Events == nil {
+		// Not an empty page: that has an empty list.
+		err = errors.New("missing events")
+	}
+	if err == nil {
+		err = json.Unmarshal(response.Events, &events)
+	}
+	if err != nil {
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("sublime api invalid json: %v", err), a.answered, resp.StatusCode))
 		return nil, err
 	}
-	return response.Events, nil
+	a.answered = true
+	return events, nil
 }
 
 // measureSkew updates the Sublime-minus-host clock difference from a response

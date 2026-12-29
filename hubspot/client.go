@@ -20,6 +20,9 @@ const (
 	logsURL             = "https://api.hubapi.com/account-info/v3/activity/audit-logs"
 	overlapPeriod       = 30 * time.Minute
 	defaultPollInterval = 30 * time.Second
+	// maxScan is the most time one scan covers, so that a long backlog is not
+	// collected in memory all at once.
+	maxScan = 24 * time.Hour
 	// Restart an uncommitted scan if its continuation keeps failing.
 	maxContinuationFailures = 8
 )
@@ -55,12 +58,18 @@ type HubSpotAdapter struct {
 
 	dedupe map[string]int64
 	scan   *auditScan
+
+	// answered is set by the first good answer of the API.
+	answered bool
+	// readUntil is where the last finished scan ended.
+	readUntil time.Time
 }
 
 // auditScan retains a fixed query window and its collected pages on request errors.
 // Records are not added to the overlap deduper until the complete result is returned.
 type auditScan struct {
-	start, until, after  string
+	start, after         string
+	until                time.Time
 	items                []utils.Dict
 	seen                 map[string]bool
 	continuationFailures int
@@ -200,19 +209,21 @@ func (a *HubSpotAdapter) fetchEvents() {
 
 func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 	if a.scan == nil {
-		currentTime := time.Now()
-		var start string
-
-		if t := currentTime.Add(-overlapPeriod); t.Before(notBefore) {
-			start = notBefore.UTC().Format(time.RFC3339)
-		} else {
-			start = currentTime.Add(-overlapPeriod).UTC().Format(time.RFC3339)
+		// Continue from the last finished scan, however long ago that was.
+		start := a.readUntil.Add(-overlapPeriod)
+		if start.Before(notBefore) {
+			start = notBefore
 		}
-		until := currentTime.UTC().Format(time.RFC3339)
 
-		a.scan = &auditScan{start: start, until: until, seen: make(map[string]bool)}
+		until := time.Now()
+		if until.Sub(start) > maxScan {
+			until = start.Add(maxScan)
+		}
+
+		a.scan = &auditScan{start: start.UTC().Format(time.RFC3339), until: until.UTC(), seen: make(map[string]bool)}
 	}
 	scan := a.scan
+	until := scan.until.Format(time.RFC3339)
 	complete := false
 	defer func() {
 		if complete || scan.after == "" {
@@ -226,17 +237,17 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		}
 	}()
 
-	for {
+	for !a.doStop.IsSet() {
 		// Prepare the request.
 		req, err := http.NewRequest("GET", a.apiURL, nil)
-		a.conf.ClientOptions.DebugLog(fmt.Sprintf("requesting from %s starting at %s until %s", a.apiURL, scan.start, scan.until))
+		a.conf.ClientOptions.DebugLog(fmt.Sprintf("requesting from %s starting at %s until %s", a.apiURL, scan.start, until))
 		if err != nil {
 			a.doStop.Set()
 			return nil
 		}
 		q := req.URL.Query()
 		q.Set("occurredAfter", scan.start)
-		q.Set("occurredBefore", scan.until)
+		q.Set("occurredBefore", until)
 		if scan.after != "" {
 			q.Set("after", scan.after)
 		}
@@ -248,7 +259,7 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		// Issue the request.
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("http.Client.Do(): %v", err))
+			a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("http.Client.Do(): %v", err), a.answered, 0))
 			return nil
 		}
 
@@ -256,14 +267,14 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		if resp.StatusCode != http.StatusOK {
 			body, _ := ioutil.ReadAll(resp.Body)
 			resp.Body.Close()
-			a.conf.ClientOptions.OnError(fmt.Errorf("hubspot api non-200: %s\nREQUEST: %s\nRESPONSE: %s", resp.Status, string(body), string(body)))
+			a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("hubspot api non-200: %s\nREQUEST: %s\nRESPONSE: %s", resp.Status, string(body), string(body)), a.answered, resp.StatusCode))
 			return nil
 		}
 
 		body, err := ioutil.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("error: %v", err))
+			a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("error: %v", err), a.answered, resp.StatusCode))
 			return nil
 		}
 
@@ -275,19 +286,27 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 					After string `json:"after"`
 				} `json:"next"`
 			} `json:"paging"`
-			Results []utils.Dict `json:"results"`
+			Results json.RawMessage `json:"results"`
 		}
+		var items []utils.Dict
 		err = json.Unmarshal(body, &response)
+		if err == nil && response.Results == nil {
+			// Not an empty page: that has an empty list.
+			err = errors.New("missing results")
+		}
+		if err == nil {
+			err = json.Unmarshal(response.Results, &items)
+		}
 		if err != nil {
-			a.conf.ClientOptions.OnError(fmt.Errorf("hubspot api invalid json: %v", err))
+			a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("hubspot api invalid json: %v", err), a.answered, resp.StatusCode))
 			return nil
 		}
 		//a.conf.ClientOptions.DebugLog(fmt.Sprintf("results: %s", response))
 
+		a.answered = true
 		scan.continuationFailures = 0
 
 		// Collect items.
-		items := response.Results
 		var newItems []utils.Dict
 		for _, item := range items {
 			eventid, _ := item["id"].(string)
@@ -301,9 +320,14 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 
 		// Follow the opaque token without changing the time window.
 		if response.Paging.Next.After == "" {
+			complete = true
 			break
 		}
 		scan.after = response.Paging.Next.After
+	}
+	if !complete {
+		// The adapter is stopping.
+		return nil
 	}
 
 	for _, item := range scan.items {
@@ -312,12 +336,12 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		epoch, _ := time.Parse(time.RFC3339, timestamp)
 		a.dedupe[eventid] = epoch.Unix()
 	}
-	complete = true
 	a.scan = nil
+	a.readUntil = scan.until
 
-	// Cull old dedupe entries.
+	// Cull the dedupe entries that the next scan does not read again.
 	for k, v := range a.dedupe {
-		if v < time.Now().Add(-overlapPeriod).Unix() {
+		if v < a.readUntil.Add(-overlapPeriod).Unix() {
 			delete(a.dedupe, k)
 		}
 	}
