@@ -251,6 +251,16 @@ be added purely through configuration. See [threatlocker/README.md](./threatlock
 ./general threatlocker client_options.identity.installation_key=e9a3bcdf-efa2-47ae-b6df-579a02f3a54d client_options.identity.oid=8cbe27f4-bfa1-4afb-ba19-138cd51389cd client_options.platform=json client_options.sensor_seed_key=threatlocker api_key=$THREATLOCKER_API_TOKEN instance=g
 ```
 
+### Palo Alto Cortex XDR
+
+Pulls alerts, incidents and management audit logs (and, optionally, agent
+audit reports) from the Cortex XDR public API, using a Cortex XDR API key.
+Collection is outbound HTTPS only. See [cortex_xdr/README.md](./cortex_xdr/README.md).
+
+```
+./general cortex_xdr client_options.identity.installation_key=e9a3bcdf-efa2-47ae-b6df-579a02f3a54d client_options.identity.oid=8cbe27f4-bfa1-4afb-ba19-138cd51389cd client_options.platform=json client_options.sensor_seed_key=cortex-xdr fqdn=$CORTEX_FQDN api_key_id=$CORTEX_API_KEY_ID api_key=$CORTEX_API_KEY
+```
+
 ### Palo Alto SaaS Security (Prisma SaaS)
 
 Pulls activity monitoring, incident, remediation, policy violation and admin

@@ -8,6 +8,7 @@ import (
 	"github.com/refractionPOINT/usp-adapters/bitwarden"
 	"github.com/refractionPOINT/usp-adapters/box"
 	"github.com/refractionPOINT/usp-adapters/cato"
+	"github.com/refractionPOINT/usp-adapters/cortex_xdr"
 	"github.com/refractionPOINT/usp-adapters/cylance"
 	"github.com/refractionPOINT/usp-adapters/defender"
 	"github.com/refractionPOINT/usp-adapters/duo"
@@ -97,4 +98,5 @@ type GeneralConfigs struct {
 	PrismaSaaS        usp_prisma_saas.PrismaSaaSConfig                `json:"prisma_saas" yaml:"prisma_saas"`
 	TrendMicro        usp_trendmicro.TrendMicroConfig                 `json:"trendmicro" yaml:"trendmicro"`
 	Wiz               usp_wiz.WizConfig                               `json:"wiz" yaml:"wiz"`
+	CortexXDR         usp_cortex_xdr.CortexXDRConfig                  `json:"cortex_xdr" yaml:"cortex_xdr"`
 }
