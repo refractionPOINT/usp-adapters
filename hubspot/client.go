@@ -20,6 +20,9 @@ const (
 	logsURL             = "https://api.hubapi.com/account-info/v3/activity/audit-logs"
 	overlapPeriod       = 30 * time.Minute
 	defaultPollInterval = 30 * time.Second
+	// maxScan is the most time one scan covers, so that a long backlog is not
+	// collected in memory all at once.
+	maxScan = 24 * time.Hour
 	// Restart an uncommitted scan if its continuation keeps failing.
 	maxContinuationFailures = 8
 )
@@ -212,7 +215,12 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 			start = notBefore
 		}
 
-		a.scan = &auditScan{start: start.UTC().Format(time.RFC3339), until: time.Now().UTC(), seen: make(map[string]bool)}
+		until := time.Now()
+		if until.Sub(start) > maxScan {
+			until = start.Add(maxScan)
+		}
+
+		a.scan = &auditScan{start: start.UTC().Format(time.RFC3339), until: until.UTC(), seen: make(map[string]bool)}
 	}
 	scan := a.scan
 	until := scan.until.Format(time.RFC3339)
@@ -229,7 +237,7 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		}
 	}()
 
-	for {
+	for !a.doStop.IsSet() {
 		// Prepare the request.
 		req, err := http.NewRequest("GET", a.apiURL, nil)
 		a.conf.ClientOptions.DebugLog(fmt.Sprintf("requesting from %s starting at %s until %s", a.apiURL, scan.start, until))
@@ -278,9 +286,17 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 					After string `json:"after"`
 				} `json:"next"`
 			} `json:"paging"`
-			Results []utils.Dict `json:"results"`
+			Results json.RawMessage `json:"results"`
 		}
+		var items []utils.Dict
 		err = json.Unmarshal(body, &response)
+		if err == nil && response.Results == nil {
+			// Not an empty page: that has an empty list.
+			err = errors.New("missing results")
+		}
+		if err == nil {
+			err = json.Unmarshal(response.Results, &items)
+		}
 		if err != nil {
 			a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("hubspot api invalid json: %v", err), a.answered, resp.StatusCode))
 			return nil
@@ -291,7 +307,6 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		scan.continuationFailures = 0
 
 		// Collect items.
-		items := response.Results
 		var newItems []utils.Dict
 		for _, item := range items {
 			eventid, _ := item["id"].(string)
@@ -305,9 +320,14 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 
 		// Follow the opaque token without changing the time window.
 		if response.Paging.Next.After == "" {
+			complete = true
 			break
 		}
 		scan.after = response.Paging.Next.After
+	}
+	if !complete {
+		// The adapter is stopping.
+		return nil
 	}
 
 	for _, item := range scan.items {
@@ -316,7 +336,6 @@ func (a *HubSpotAdapter) makeOneRequest(notBefore time.Time) []utils.Dict {
 		epoch, _ := time.Parse(time.RFC3339, timestamp)
 		a.dedupe[eventid] = epoch.Unix()
 	}
-	complete = true
 	a.scan = nil
 	a.readUntil = scan.until
 

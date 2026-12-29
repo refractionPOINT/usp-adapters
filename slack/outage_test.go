@@ -14,9 +14,10 @@ import (
 
 func TestOutage(t *testing.T) {
 	outagetest.TestFeed(t, outagetest.Feed{
-		PollInterval: defaultPollInterval,
-		CatchUp:      maxErrorBackoff + time.Minute,
-		MayRepeat:    true,
+		PollInterval:     defaultPollInterval,
+		CatchUp:          maxErrorBackoff + time.Minute,
+		MayRepeat:        true,
+		QuietOnOtherJSON: true,
 		Start: func(client *http.Client, options uspclient.ClientOptions, sink *outagetest.Sink) func() {
 			a := &SlackAdapter{
 				conf:         SlackConfig{ClientOptions: options},

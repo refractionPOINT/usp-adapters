@@ -423,14 +423,23 @@ func (a *SublimeAdapter) fetchPage(reqURL string) ([]utils.Dict, error) {
 	a.measureSkew(resp.Header.Get("Date"))
 
 	var response struct {
-		Events []utils.Dict `json:"events"`
+		Events json.RawMessage `json:"events"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil {
+	var events []utils.Dict
+	err = json.Unmarshal(body, &response)
+	if err == nil && response.Events == nil {
+		// Not an empty page: that has an empty list.
+		err = errors.New("missing events")
+	}
+	if err == nil {
+		err = json.Unmarshal(response.Events, &events)
+	}
+	if err != nil {
 		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("sublime api invalid json: %v", err), a.answered, resp.StatusCode))
 		return nil, err
 	}
 	a.answered = true
-	return response.Events, nil
+	return events, nil
 }
 
 // measureSkew updates the Sublime-minus-host clock difference from a response

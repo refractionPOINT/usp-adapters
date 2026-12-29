@@ -44,6 +44,9 @@ type Feed struct {
 	// MayRepeat is set when an outage between two pages may ship the records of
 	// the earlier pages again.
 	MayRepeat bool
+	// QuietOnOtherJSON is set when the adapter takes a JSON answer that is not a
+	// result for an empty one. It must still not lose its place on it.
+	QuietOnOtherJSON bool
 	// NoTimeout is set when the client of the adapter does not time out.
 	NoTimeout bool
 
@@ -291,6 +294,7 @@ func testLosesNoRecords(t *testing.T, feed Feed) {
 		{name: "200 breaks off", fail: always(BreakOff(http.StatusOK))},
 		{name: "503 breaks off", fail: always(BreakOff(http.StatusServiceUnavailable))},
 		{name: "200 is not JSON", fail: always(Answer(http.StatusOK, "<html>Down for maintenance</html>"))},
+		{name: "200 is not a result", fail: always(Answer(http.StatusOK, `{"message": "try again later"}`))},
 		{name: "after one more answer", mayRepeat: feed.MayRepeat, fail: func() func() Failure {
 			answered := false
 			return func() Failure {
@@ -320,6 +324,9 @@ func testLosesNoRecords(t *testing.T, feed Feed) {
 					h.RequireCollected(t, want, o.mayRepeat)
 					advisory, fatal := h.Reports()
 					require.Empty(t, fatal, "an outage must not restart the adapter")
+					if o.name == "200 is not a result" && feed.QuietOnOtherJSON {
+						return
+					}
 					require.NotEmpty(t, advisory, "an outage must be reported")
 				})
 			})

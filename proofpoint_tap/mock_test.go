@@ -343,8 +343,8 @@ func startMockAdapter(t *testing.T, serverURL, principal, secret string, sink us
 // --- tests ----------------------------------------------------------------------
 
 // Note on fixture timestamps: the adapter's first poll queries the interval
-// [adapterStart-2min, now], and every later poll [queryEndTime-2min, now], so
-// fixtures stamped "just now" are inside every window of a fast-polling test.
+// [adapterStart-2min, now], and every later poll the time from 2 minutes before
+// the previous poll, so fixtures stamped "just now" are inside every window of a fast-polling test.
 
 // TestMockAllCategoriesEndToEnd drives the adapter against the mock API and
 // asserts the exact events shipped from each of the four SIEM categories:
@@ -541,8 +541,8 @@ func TestMockRejectsBadCredentialsShipsNothing(t *testing.T) {
 
 // TestMockHourCapOnBacklog verifies that when the cursor is far in the past
 // the adapter requests at most a one-hour interval (it asks for the 1-hour
-// cap minus a 1-minute trim, i.e. a 59-minute window starting at the
-// cursor-2min overlap) and advances its cursor to the returned queryEndTime,
+// cap minus a 1-minute trim, i.e. a 59-minute window starting at the cursor)
+// and advances its cursor to the returned queryEndTime,
 // rather than asking the API for an over-wide window it would reject.
 func TestMockHourCapOnBacklog(t *testing.T) {
 	mock := newMockProofpointTap(testPrincipal, testSecret)
@@ -570,8 +570,8 @@ func TestMockHourCapOnBacklog(t *testing.T) {
 	_, start, end := mock.lastRequest()
 	assert.Equal(t, 59*time.Minute, end.Sub(start),
 		"a backlogged cursor must be queried as a capped 59 minute interval")
-	assert.WithinDuration(t, since.Add(-2*time.Minute), start, 2*time.Second,
-		"the capped interval still starts at cursor-2min")
+	assert.WithinDuration(t, since, start, 2*time.Second,
+		"the capped interval starts at the cursor")
 
 	// The cursor advances to the response's queryEndTime (the interval end),
 	// so the adapter walks the backlog forward an hour at a time.

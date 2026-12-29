@@ -20,10 +20,11 @@ func outageFeed(fetch func(*DuoAdapter)) outagetest.Feed {
 	return outagetest.Feed{
 		// A rate limited request is repeated by the Duo client for about a
 		// minute before it fails.
-		PollInterval: time.Minute,
-		CatchUp:      5 * time.Minute,
-		MayRepeat:    true,
-		NoTimeout:    true,
+		PollInterval:     time.Minute,
+		CatchUp:          5 * time.Minute,
+		MayRepeat:        true,
+		QuietOnOtherJSON: true,
+		NoTimeout:        true,
 		Start: func(client *http.Client, options uspclient.ClientOptions, sink *outagetest.Sink) func() {
 			api := duoapi.NewDuoApi("fake", "fake", "duo.example.com", "test")
 			api.SetCustomHTTPClient(client)

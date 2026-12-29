@@ -13,12 +13,12 @@ import (
 )
 
 // outageFeed polls a TAP API with the limits of the real one: a request spans
-// 30 seconds to an hour and starts at most 7 days ago. A request that spans more
-// than tooLarge is never answered in time.
+// 30 seconds to an hour and starts at most 7 days ago. An answer takes longer the
+// more time it spans, and does not come in time for more than tooLarge.
 func outageFeed(tooLarge time.Duration) outagetest.Feed {
 	return outagetest.Feed{
 		PollInterval: queryInterval * time.Second,
-		CatchUp:      15 * time.Minute,
+		CatchUp:      20 * time.Minute,
 		Start: func(client *http.Client, options uspclient.ClientOptions, sink *outagetest.Sink) func() {
 			a := &ProofpointTapAdapter{
 				conf:          ProofpointTapConfig{ClientOptions: options},
@@ -46,6 +46,7 @@ func outageFeed(tooLarge time.Duration) outagetest.Feed {
 			if span > tooLarge {
 				return outagetest.Failure(outagetest.Hang)
 			}
+			time.Sleep(time.Duration(float64(span) / float64(tooLarge) * float64(29*time.Second)))
 			// Each record is in one of the four categories.
 			categories := []string{catMessagesDelivered, catMessagesBlocked, catClicksPermitted, catClicksBlocked}
 			answer := map[string]any{"queryEndTime": to}
@@ -78,7 +79,7 @@ func TestOutageAnswerWithoutEndTime(t *testing.T) {
 		time.Sleep(time.Hour)
 		v.Fail(nil)
 		want := v.Records(func(time.Time) bool { return true })
-		time.Sleep(15 * time.Minute)
+		time.Sleep(20 * time.Minute)
 		h.RequireCollected(t, want, false)
 		_, fatal := h.Reports()
 		require.Empty(t, fatal)
@@ -86,19 +87,29 @@ func TestOutageAnswerWithoutEndTime(t *testing.T) {
 }
 
 // A backlog that is too large to be answered an hour at a time is read in
-// smaller pieces.
+// smaller pieces, even if a normal poll is already close to what the API can
+// answer in time: it spans about 3.5 minutes here.
 func TestOutageLargeBacklog(t *testing.T) {
-	outagetest.Run(t, outageFeed(15*time.Minute), nil, func(t *testing.T, v *outagetest.Vendor, h *outagetest.Host) {
-		time.Sleep(10 * time.Minute)
-		v.Fail(outagetest.Unreachable)
-		time.Sleep(3 * time.Hour)
-		v.Fail(nil)
-		want := v.Records(func(time.Time) bool { return true })
-		time.Sleep(2 * time.Hour)
-		h.RequireCollected(t, want, false)
-		_, fatal := h.Reports()
-		require.Empty(t, fatal)
-	})
+	for _, tooLarge := range []time.Duration{4 * time.Minute, 6 * time.Minute, 9 * time.Minute, 15 * time.Minute} {
+		for _, length := range []time.Duration{time.Minute, 10 * time.Minute, 3 * time.Hour} {
+			t.Run(tooLarge.String()+"/"+length.String(), func(t *testing.T) {
+				outagetest.Run(t, outageFeed(tooLarge), nil, func(t *testing.T, v *outagetest.Vendor, h *outagetest.Host) {
+					time.Sleep(time.Hour)
+					advisory, fatal := h.Reports()
+					require.Empty(t, append(advisory, fatal...), "a normal poll must work")
+					v.Fail(outagetest.Unreachable)
+					time.Sleep(length)
+					v.Fail(nil)
+					time.Sleep(4*length + 20*time.Minute)
+
+					caughtUp := time.Now().Add(-5 * time.Minute)
+					h.RequireCollected(t, v.Records(caughtUp.After), false)
+					_, fatal = h.Reports()
+					require.Empty(t, fatal)
+				})
+			})
+		}
+	}
 }
 
 // After an outage longer than the API goes back, collection continues from the
