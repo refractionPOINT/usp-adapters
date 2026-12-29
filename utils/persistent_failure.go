@@ -1,10 +1,13 @@
 package utils
 
-import "errors"
+import (
+	"errors"
+	"net/http"
+)
 
 // ErrPersistentVendorFailure marks an error delivered to ClientOptions.OnError
-// as advisory: the vendor has been failing for a long continuous interval, but
-// the adapter is still running, keeps retrying from its current cursor and will
+// as advisory: the vendor is failing, usually for a while already, but the
+// adapter is still running, keeps retrying from its current cursor and will
 // catch up once the vendor recovers. Embedders should surface such an error
 // (log it, show it to the user) and must NOT stop or restart the adapter in
 // response: a restarted adapter may begin at "now" or at the latest offset and
@@ -31,4 +34,21 @@ func PersistentVendorFailure(err error) error {
 		return nil
 	}
 	return &persistentFailure{err: err}
+}
+
+// VendorRequestError returns err, a failed request to the vendor, as an adapter
+// that keeps its place and repeats the request reports it to OnError. status is
+// the status of the response, or 0 if there was none.
+//
+// It is advisory once the feed was answered, because from then on a restart can
+// skip records. It stays an ordinary error for a feed that was never answered,
+// which may be misconfigured, and when the vendor rejects the request: a 4xx
+// other than a timeout or a rate limit.
+func VendorRequestError(err error, answered bool, status int) error {
+	rejected := status >= 400 && status < 500 &&
+		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+	if !answered || rejected {
+		return err
+	}
+	return PersistentVendorFailure(err)
 }

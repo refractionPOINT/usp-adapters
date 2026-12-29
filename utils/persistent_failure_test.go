@@ -21,3 +21,13 @@ func TestPersistentVendorFailureKeepsTextAndChain(t *testing.T) {
 	require.NotErrorIs(t, errCause, ErrPersistentVendorFailure)
 	require.Nil(t, PersistentVendorFailure(nil))
 }
+
+func TestVendorRequestErrorIsAdvisoryOnlyWhileWaitingHelps(t *testing.T) {
+	for _, status := range []int{0, 200, 408, 429, 500, 503} {
+		require.ErrorIs(t, VendorRequestError(errCause, true, status), ErrPersistentVendorFailure, "status %d", status)
+		require.Equal(t, errCause, VendorRequestError(errCause, false, status), "never answered, status %d", status)
+	}
+	for _, status := range []int{400, 401, 403, 404, 499} {
+		require.Equal(t, errCause, VendorRequestError(errCause, true, status), "status %d", status)
+	}
+}

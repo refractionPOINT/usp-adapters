@@ -84,8 +84,10 @@ type SublimeAdapter struct {
 	// host's now plus skew, so a host clock running ahead -- or corrected
 	// between polls -- cannot move the cursor past events Sublime has not
 	// created yet.
-	skew       time.Duration
-	started    bool
+	skew    time.Duration
+	started bool
+	// answered is set by the first good answer of the API.
+	answered   bool
 	skewWarned bool
 }
 
@@ -403,19 +405,19 @@ func (a *SublimeAdapter) fetchPage(reqURL string) ([]utils.Dict, error) {
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("http.Client.Do(): %v", err))
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("http.Client.Do(): %v", err), a.answered, 0))
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("read body error: %v", err))
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("sublime api non-200: %s\nRESPONSE: %s", resp.Status, string(body))
-		a.conf.ClientOptions.OnError(err)
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(err, a.answered, resp.StatusCode))
+		return nil, err
+	}
+	if err != nil {
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("read body error: %v", err), a.answered, resp.StatusCode))
 		return nil, err
 	}
 	a.measureSkew(resp.Header.Get("Date"))
@@ -424,9 +426,10 @@ func (a *SublimeAdapter) fetchPage(reqURL string) ([]utils.Dict, error) {
 		Events []utils.Dict `json:"events"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
-		a.conf.ClientOptions.OnError(fmt.Errorf("sublime api invalid json: %v", err))
+		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("sublime api invalid json: %v", err), a.answered, resp.StatusCode))
 		return nil, err
 	}
+	a.answered = true
 	return response.Events, nil
 }
 
