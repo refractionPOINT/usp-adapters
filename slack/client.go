@@ -59,7 +59,7 @@ type SlackAdapter struct {
 
 type slackResponse struct {
 	Entries  []utils.Dict `json:"entries,omitempty"`
-	Metadata struct {
+	Metadata *struct {
 		NextCursor string `json:"next_cursor,omitempty"`
 	} `json:"response_metadata"`
 }
@@ -336,13 +336,21 @@ func (a *SlackAdapter) makeOneContentRequest(lastTime int64, page string) ([]uti
 
 	// Parse the response.
 	respData := slackResponse{}
-	jsonDecoder := json.NewDecoder(resp.Body)
-	if err := jsonDecoder.Decode(&respData); err != nil {
+	err = json.NewDecoder(resp.Body).Decode(&respData)
+	if err == nil && respData.Entries == nil && respData.Metadata == nil {
+		// Not a page. Taken for the last one, it would end the scan early.
+		err = errors.New("missing entries")
+	}
+	if err != nil {
 		a.conf.ClientOptions.OnError(utils.VendorRequestError(fmt.Errorf("slack content api invalid json: %v", err), a.answered, resp.StatusCode))
 		return nil, "", err
 	}
 
 	a.answered = true
 
-	return respData.Entries, respData.Metadata.NextCursor, nil
+	nextCursor := ""
+	if respData.Metadata != nil {
+		nextCursor = respData.Metadata.NextCursor
+	}
+	return respData.Entries, nextCursor, nil
 }

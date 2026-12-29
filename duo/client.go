@@ -124,6 +124,15 @@ func (a *DuoAdapter) pollDelay() time.Duration {
 	return time.Minute
 }
 
+// checkStat returns an error for an answer that is not a result. Taken for the
+// last page, it would end the scan early.
+func checkStat(stat string) error {
+	if stat != "OK" {
+		return fmt.Errorf("unexpected answer from Duo API: stat %q", stat)
+	}
+	return nil
+}
+
 // requestError returns err, a failed request, as it is reported. The Duo client
 // only gives the status of the response in the text of its error.
 func requestError(name string, err error, answered bool) error {
@@ -149,6 +158,9 @@ func (a *DuoAdapter) fetchAuthLogs() {
 			results, err = a.adminClient.GetAuthLogs(minTime, window)
 		} else {
 			results, err = a.adminClient.GetAuthLogs(minTime, window, next)
+		}
+		if err == nil {
+			err = checkStat(results.Stat)
 		}
 		resLen := 0
 		if err == nil {
@@ -233,6 +245,9 @@ func (a *DuoAdapter) fetchAdminLogs() {
 			results, err = a.adminClient.GetAdminLogs(minTime)
 		} else {
 			results, err = a.adminClient.GetAdminLogs(minTime, next)
+		}
+		if err == nil {
+			err = checkStat(results.Stat)
 		}
 		logLen := 0
 		if results != nil {

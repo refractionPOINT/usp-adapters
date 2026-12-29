@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -44,9 +45,6 @@ type Feed struct {
 	// MayRepeat is set when an outage between two pages may ship the records of
 	// the earlier pages again.
 	MayRepeat bool
-	// QuietOnOtherJSON is set when the adapter takes a JSON answer that is not a
-	// result for an empty one. It must still not lose its place on it.
-	QuietOnOtherJSON bool
 	// NoTimeout is set when the client of the adapter does not time out.
 	NoTimeout bool
 
@@ -270,41 +268,27 @@ func Run(t *testing.T, feed Feed, fail Failure, test func(t *testing.T, v *Vendo
 // TestFeed runs every check on a feed.
 func TestFeed(t *testing.T, feed Feed) {
 	t.Run("loses no records", func(t *testing.T) { testLosesNoRecords(t, feed) })
+	t.Run("loses no records between pages", func(t *testing.T) { testLosesNoRecordsBetweenPages(t, feed) })
 	t.Run("rejected request is fatal", func(t *testing.T) { testRejectedIsFatal(t, feed) })
 	t.Run("never answered is fatal", func(t *testing.T) { testNeverAnsweredIsFatal(t, feed) })
 }
 
 // Every record created before, during and after an outage is collected.
 func testLosesNoRecords(t *testing.T, feed Feed) {
-	unavailable := Answer(http.StatusServiceUnavailable, "")
-	always := func(f Failure) func() func() Failure {
-		return func() func() Failure { return func() Failure { return f } }
-	}
 	outages := []struct {
-		name      string
-		fail      func() func() Failure
-		mayRepeat bool
+		name string
+		fail Failure
 	}{
-		{name: "408", fail: always(Answer(http.StatusRequestTimeout, ""))},
-		{name: "429", fail: always(Answer(http.StatusTooManyRequests, ""))},
-		{name: "500", fail: always(Answer(http.StatusInternalServerError, ""))},
-		{name: "503", fail: always(unavailable)},
-		{name: "unreachable", fail: always(Unreachable)},
-		{name: "timeout", fail: always(Hang)},
-		{name: "200 breaks off", fail: always(BreakOff(http.StatusOK))},
-		{name: "503 breaks off", fail: always(BreakOff(http.StatusServiceUnavailable))},
-		{name: "200 is not JSON", fail: always(Answer(http.StatusOK, "<html>Down for maintenance</html>"))},
-		{name: "200 is not a result", fail: always(Answer(http.StatusOK, `{"message": "try again later"}`))},
-		{name: "after one more answer", mayRepeat: feed.MayRepeat, fail: func() func() Failure {
-			answered := false
-			return func() Failure {
-				if !answered {
-					answered = true
-					return nil
-				}
-				return unavailable
-			}
-		}},
+		{name: "408", fail: Answer(http.StatusRequestTimeout, "")},
+		{name: "429", fail: Answer(http.StatusTooManyRequests, "")},
+		{name: "500", fail: Answer(http.StatusInternalServerError, "")},
+		{name: "503", fail: Answer(http.StatusServiceUnavailable, "")},
+		{name: "unreachable", fail: Unreachable},
+		{name: "timeout", fail: Hang},
+		{name: "200 breaks off", fail: BreakOff(http.StatusOK)},
+		{name: "503 breaks off", fail: BreakOff(http.StatusServiceUnavailable)},
+		{name: "200 is not JSON", fail: Answer(http.StatusOK, "<html>Down for maintenance</html>")},
+		{name: "200 is not a result", fail: Answer(http.StatusOK, `{"message": "try again later"}`)},
 	}
 	for _, o := range outages {
 		if o.name == "timeout" && feed.NoTimeout {
@@ -315,19 +299,53 @@ func testLosesNoRecords(t *testing.T, feed Feed) {
 				Run(t, feed, nil, func(t *testing.T, v *Vendor, h *Host) {
 					// Records from before the outage are still unread.
 					time.Sleep(10*time.Minute - time.Second)
-					v.failWith(o.fail())
+					v.Fail(o.fail)
 					time.Sleep(length)
 					v.Fail(nil)
 					want := v.Records(func(ts time.Time) bool { return ts.After(v.created) })
 					time.Sleep(feed.CatchUp)
 
-					h.RequireCollected(t, want, o.mayRepeat)
+					h.RequireCollected(t, want, false)
 					advisory, fatal := h.Reports()
 					require.Empty(t, fatal, "an outage must not restart the adapter")
-					if o.name == "200 is not a result" && feed.QuietOnOtherJSON {
-						return
-					}
 					require.NotEmpty(t, advisory, "an outage must be reported")
+				})
+			})
+		}
+	}
+}
+
+// The vendor fails again while the backlog of a long outage is being read, after
+// some of its pages were answered.
+func testLosesNoRecordsBetweenPages(t *testing.T, feed Feed) {
+	failures := map[string]Failure{
+		"503":                 Answer(http.StatusServiceUnavailable, ""),
+		"200 breaks off":      BreakOff(http.StatusOK),
+		"200 is not a result": Answer(http.StatusOK, `{"message": "try again later"}`),
+	}
+	for name, failure := range failures {
+		for answers := 1; answers <= 3; answers++ {
+			t.Run(fmt.Sprintf("%s/after %d", name, answers), func(t *testing.T) {
+				Run(t, feed, nil, func(t *testing.T, v *Vendor, h *Host) {
+					time.Sleep(10 * time.Minute)
+					v.Fail(Unreachable)
+					time.Sleep(8 * time.Hour)
+					left := answers
+					v.failWith(func() Failure {
+						if left > 0 {
+							left--
+							return nil
+						}
+						return failure
+					})
+					time.Sleep(20 * time.Minute)
+					v.Fail(nil)
+					want := v.Records(func(ts time.Time) bool { return ts.After(v.created) })
+					time.Sleep(feed.CatchUp)
+
+					h.RequireCollected(t, want, feed.MayRepeat)
+					_, fatal := h.Reports()
+					require.Empty(t, fatal, "an outage must not restart the adapter")
 				})
 			})
 		}

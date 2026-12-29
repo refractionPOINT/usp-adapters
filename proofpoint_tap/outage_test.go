@@ -18,7 +18,7 @@ import (
 func outageFeed(tooLarge time.Duration) outagetest.Feed {
 	return outagetest.Feed{
 		PollInterval: queryInterval * time.Second,
-		CatchUp:      20 * time.Minute,
+		CatchUp:      40 * time.Minute,
 		Start: func(client *http.Client, options uspclient.ClientOptions, sink *outagetest.Sink) func() {
 			a := &ProofpointTapAdapter{
 				conf:          ProofpointTapConfig{ClientOptions: options},

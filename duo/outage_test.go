@@ -2,6 +2,7 @@ package usp_duo
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,11 +21,10 @@ func outageFeed(fetch func(*DuoAdapter)) outagetest.Feed {
 	return outagetest.Feed{
 		// A rate limited request is repeated by the Duo client for about a
 		// minute before it fails.
-		PollInterval:     time.Minute,
-		CatchUp:          5 * time.Minute,
-		MayRepeat:        true,
-		QuietOnOtherJSON: true,
-		NoTimeout:        true,
+		PollInterval: time.Minute,
+		CatchUp:      5 * time.Minute,
+		MayRepeat:    true,
+		NoTimeout:    true,
 		Start: func(client *http.Client, options uspclient.ClientOptions, sink *outagetest.Sink) func() {
 			api := duoapi.NewDuoApi("fake", "fake", "duo.example.com", "test")
 			api.SetCustomHTTPClient(client)
@@ -41,8 +41,9 @@ func outageFeed(fetch func(*DuoAdapter)) outagetest.Feed {
 			}()
 			return func() { a.Close() }
 		},
-		// Oldest first. The cursor of a page of authentication logs is the time
-		// of its last record; administrator logs have no cursor.
+		// Authentication logs come newest first, and the cursor of a page is the
+		// time of its last record. Administrator logs come oldest first, without
+		// a cursor.
 		Serve: func(v *outagetest.Vendor, r *http.Request) any {
 			q := r.URL.Query()
 			minTime, _ := strconv.ParseInt(q.Get("mintime"), 10, 64)
@@ -50,11 +51,14 @@ func outageFeed(fetch func(*DuoAdapter)) outagetest.Feed {
 			if !auth {
 				minTime *= 1000
 			}
-			after, _ := strconv.ParseInt(q.Get("next_offset"), 10, 64)
-			records := v.Records(func(ts time.Time) bool { return ts.UnixMilli() >= minTime && ts.UnixMilli() > after })
+			before, err := strconv.ParseInt(q.Get("next_offset"), 10, 64)
+			records := v.Records(func(ts time.Time) bool {
+				return ts.UnixMilli() >= minTime && (err != nil || ts.UnixMilli() < before)
+			})
 			limit := 1000
 			if auth {
 				limit = 100
+				slices.Reverse(records)
 			}
 			metadata := utils.Dict{}
 			if len(records) > limit {
