@@ -1,4 +1,27 @@
 steps:
+- id: require-release-on-master
+  name: 'gcr.io/cloud-builders/git'
+  waitFor: ['-']
+  entrypoint: bash
+  env:
+  - 'TAG_NAME=$TAG_NAME'
+  - 'COMMIT_SHA=$COMMIT_SHA'
+  args:
+  - -c
+  - |
+    set -euo pipefail
+    # Suffixed tags (v1.2.3-something) are test builds and may come from any branch.
+    if ! [[ "$$TAG_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$$ ]]; then
+      echo "$$TAG_NAME is a test tag, not checking its branch"
+      exit 0
+    fi
+    # Commits only: the build checkout may be shallow, and no files are needed.
+    git clone -q --bare --filter=tree:0 --single-branch --branch master https://github.com/refractionPOINT/usp-adapters.git /tmp/master
+    if ! git -C /tmp/master merge-base --is-ancestor "$$COMMIT_SHA" master; then
+      echo "ERROR: $$TAG_NAME ($$COMMIT_SHA) is not on master. Merge it first, then tag the merged commit." >&2
+      exit 1
+    fi
+    echo "$$TAG_NAME ($$COMMIT_SHA) is on master"
 - name: 'gcr.io/cloud-builders/gcloud'
   entrypoint: 'bash'
   id: get-github-keys
@@ -260,7 +283,7 @@ steps:
   id: release-gate
   entrypoint: 'bash'
   args: ['-c', 'true']
-  waitFor: ['build-freebsdamd64', 'build-netbsdamd64', 'build-openbsdamd64', 'build-aixppc64', 'sign-binaries', 'sign-win64-legacy', 'build-docker-zeek', 'build-docker-zeek-extract', 'build-docker-k8s-pods', 'build-linux64-connectivity', 'build-win64-connectivity', 'build-macos64-connectivity', 'build-macosarm64-connectivity', 'build-linuxarm-connectivity', 'build-linuxarm64-connectivity', 'build-solarisamd64-connectivity', 'build-aixppc64-connectivity', 'build-freebsdamd64-connectivity', 'build-netbsdamd64-connectivity', 'build-openbsdamd64-connectivity']
+  waitFor: ['require-release-on-master', 'build-freebsdamd64', 'build-netbsdamd64', 'build-openbsdamd64', 'build-aixppc64', 'sign-binaries', 'sign-win64-legacy', 'build-docker-zeek', 'build-docker-zeek-extract', 'build-docker-k8s-pods', 'build-linux64-connectivity', 'build-win64-connectivity', 'build-macos64-connectivity', 'build-macosarm64-connectivity', 'build-linuxarm-connectivity', 'build-linuxarm64-connectivity', 'build-solarisamd64-connectivity', 'build-aixppc64-connectivity', 'build-freebsdamd64-connectivity', 'build-netbsdamd64-connectivity', 'build-openbsdamd64-connectivity']
 
 # Publish
 - name: 'gcr.io/cloud-builders/gsutil'
